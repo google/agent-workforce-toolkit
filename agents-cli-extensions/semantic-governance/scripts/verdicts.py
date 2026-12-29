@@ -350,11 +350,11 @@ def changes_between(
 
 def run_list(args: argparse.Namespace) -> int:
   """Prints recent verdicts."""
-  ctx = ctx_mod.context_from_args(args)
   try:
     since = parse_since(args.since)
   except VerdictError as e:
-    return ctx_mod.print_error(ctx.as_json, str(e))
+    return ctx_mod.print_error(bool(getattr(args, "as_json", False)), str(e))
+  ctx = ctx_mod.context_from_args(args)
 
   verdicts, note = fetch(
       ctx,

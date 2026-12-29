@@ -477,11 +477,13 @@ def render(ctx: ctx_mod.Context, summary: Summary, since: str) -> str:
 
 def run_summary(args: argparse.Namespace) -> int:
   """Prints the aggregate summary."""
-  ctx = ctx_mod.context_from_args(args)
   try:
     since, _ = timespec.parse_since(args.since)
   except ValueError as e:
-    return ctx_mod.print_error(ctx.as_json, f"--since: {e}")
+    return ctx_mod.print_error(
+        bool(getattr(args, "as_json", False)), f"--since: {e}"
+    )
+  ctx = ctx_mod.context_from_args(args)
   end = datetime.datetime.now(datetime.timezone.utc).strftime(
       "%Y-%m-%dT%H:%M:%SZ"
   )
