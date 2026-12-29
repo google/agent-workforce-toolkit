@@ -1,0 +1,448 @@
+{
+  "mosaicLayout": {
+    "columns": 12,
+    "tiles": [
+      {
+        "xPos": 0,
+        "yPos": 0,
+        "width": 3,
+        "height": 4,
+        "widget": {
+          "title": "Evaluations / min (total)",
+          "scorecard": {
+            "timeSeriesQuery": {
+              "timeSeriesFilter": {
+                "filter": "metric.type=\"aiplatform.googleapis.com/semantic_governance/evaluation_count\" resource.label.\"location\"=\"{{REGION}}\"",
+                "aggregation": {
+                  "alignmentPeriod": "60s",
+                  "perSeriesAligner": "ALIGN_DELTA",
+                  "crossSeriesReducer": "REDUCE_SUM"
+                }
+              }
+            },
+            "sparkChartView": {
+              "sparkChartType": "SPARK_LINE"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 3,
+        "yPos": 0,
+        "width": 3,
+        "height": 4,
+        "widget": {
+          "title": "Denied evaluations / min",
+          "scorecard": {
+            "timeSeriesQuery": {
+              "timeSeriesFilter": {
+                "filter": "metric.type=\"aiplatform.googleapis.com/semantic_governance/evaluation_count\" metric.label.\"final_verdict\"=\"DENY\" resource.label.\"location\"=\"{{REGION}}\"",
+                "aggregation": {
+                  "alignmentPeriod": "60s",
+                  "perSeriesAligner": "ALIGN_DELTA",
+                  "crossSeriesReducer": "REDUCE_SUM"
+                }
+              }
+            },
+            "sparkChartView": {
+              "sparkChartType": "SPARK_LINE"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 6,
+        "yPos": 0,
+        "width": 3,
+        "height": 4,
+        "widget": {
+          "title": "Requests / min (total)",
+          "scorecard": {
+            "timeSeriesQuery": {
+              "timeSeriesFilter": {
+                "filter": "metric.type=\"aiplatform.googleapis.com/semantic_governance/request_count\" resource.label.\"location\"=\"{{REGION}}\"",
+                "aggregation": {
+                  "alignmentPeriod": "60s",
+                  "perSeriesAligner": "ALIGN_DELTA",
+                  "crossSeriesReducer": "REDUCE_SUM"
+                }
+              }
+            },
+            "sparkChartView": {
+              "sparkChartType": "SPARK_LINE"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 0,
+        "yPos": 4,
+        "width": 6,
+        "height": 5,
+        "widget": {
+          "title": "Evaluations by verdict (ALLOW vs DENY)",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "timeSeriesFilter": {
+                    "filter": "metric.type=\"aiplatform.googleapis.com/semantic_governance/evaluation_count\" resource.label.\"location\"=\"{{REGION}}\"",
+                    "aggregation": {
+                      "alignmentPeriod": "60s",
+                      "perSeriesAligner": "ALIGN_DELTA",
+                      "crossSeriesReducer": "REDUCE_SUM",
+                      "groupByFields": [
+                        "metric.label.\"final_verdict\""
+                      ]
+                    }
+                  }
+                },
+                "plotType": "STACKED_AREA",
+                "targetAxis": "Y1",
+                "legendTemplate": "${metric.labels.final_verdict}"
+              }
+            ],
+            "yAxis": {
+              "label": "evaluations/min",
+              "scale": "LINEAR"
+            },
+            "chartOptions": {
+              "mode": "COLOR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 6,
+        "yPos": 4,
+        "width": 6,
+        "height": 5,
+        "widget": {
+          "title": "Requests by semantic status",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "timeSeriesFilter": {
+                    "filter": "metric.type=\"aiplatform.googleapis.com/semantic_governance/request_count\" resource.label.\"location\"=\"{{REGION}}\"",
+                    "aggregation": {
+                      "alignmentPeriod": "60s",
+                      "perSeriesAligner": "ALIGN_DELTA",
+                      "crossSeriesReducer": "REDUCE_SUM",
+                      "groupByFields": [
+                        "metric.label.\"status\""
+                      ]
+                    }
+                  }
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "${metric.labels.status}"
+              }
+            ],
+            "yAxis": {
+              "label": "requests/min",
+              "scale": "LINEAR"
+            },
+            "chartOptions": {
+              "mode": "COLOR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 0,
+        "yPos": 9,
+        "width": 6,
+        "height": 5,
+        "widget": {
+          "title": "Requests by intercepted egress type",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "timeSeriesFilter": {
+                    "filter": "metric.type=\"aiplatform.googleapis.com/semantic_governance/request_count\" metric.label.\"request_type\"=\"OTHER\" resource.label.\"location\"=\"{{REGION}}\"",
+                    "aggregation": {
+                      "alignmentPeriod": "60s",
+                      "perSeriesAligner": "ALIGN_DELTA",
+                      "crossSeriesReducer": "REDUCE_SUM"
+                    }
+                  }
+                },
+                "plotType": "STACKED_AREA",
+                "legendTemplate": "OTHER",
+                "targetAxis": "Y1"
+              },
+              {
+                "timeSeriesQuery": {
+                  "timeSeriesFilter": {
+                    "filter": "metric.type=\"aiplatform.googleapis.com/semantic_governance/request_count\" metric.label.\"request_type\"=\"LLM\" resource.label.\"location\"=\"{{REGION}}\"",
+                    "aggregation": {
+                      "alignmentPeriod": "60s",
+                      "perSeriesAligner": "ALIGN_DELTA",
+                      "crossSeriesReducer": "REDUCE_SUM"
+                    }
+                  }
+                },
+                "plotType": "STACKED_AREA",
+                "legendTemplate": "LLM",
+                "targetAxis": "Y1"
+              }
+            ],
+            "yAxis": {
+              "label": "requests/min",
+              "scale": "LINEAR"
+            },
+            "chartOptions": {
+              "mode": "COLOR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 6,
+        "yPos": 9,
+        "width": 6,
+        "height": 5,
+        "widget": {
+          "title": "Evaluation latency (p50 / p95 / p99)",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "histogram_quantile(0.50, sum by (le) (rate(aiplatform_googleapis_com:semantic_governance_evaluation_latencies_bucket{location=\"{{REGION}}\"}[5m])))"
+                },
+                "plotType": "LINE",
+                "legendTemplate": "p50",
+                "targetAxis": "Y1",
+                "minAlignmentPeriod": "300s"
+              },
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "histogram_quantile(0.95, sum by (le) (rate(aiplatform_googleapis_com:semantic_governance_evaluation_latencies_bucket{location=\"{{REGION}}\"}[5m])))"
+                },
+                "plotType": "LINE",
+                "legendTemplate": "p95",
+                "targetAxis": "Y1",
+                "minAlignmentPeriod": "300s"
+              },
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "histogram_quantile(0.99, sum by (le) (rate(aiplatform_googleapis_com:semantic_governance_evaluation_latencies_bucket{location=\"{{REGION}}\"}[5m])))"
+                },
+                "plotType": "LINE",
+                "legendTemplate": "p99",
+                "targetAxis": "Y1",
+                "minAlignmentPeriod": "300s"
+              }
+            ],
+            "yAxis": {
+              "label": "latency (s)",
+              "scale": "LINEAR"
+            },
+            "chartOptions": {
+              "mode": "COLOR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 0,
+        "yPos": 14,
+        "width": 6,
+        "height": 5,
+        "widget": {
+          "title": "Token usage by category",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "timeSeriesFilter": {
+                    "filter": "metric.type=\"aiplatform.googleapis.com/semantic_governance/evaluation_token_count\" resource.label.\"location\"=\"{{REGION}}\"",
+                    "aggregation": {
+                      "alignmentPeriod": "60s",
+                      "perSeriesAligner": "ALIGN_DELTA",
+                      "crossSeriesReducer": "REDUCE_SUM",
+                      "groupByFields": [
+                        "metric.label.\"category\""
+                      ]
+                    }
+                  }
+                },
+                "plotType": "STACKED_BAR",
+                "targetAxis": "Y1",
+                "legendTemplate": "${metric.labels.category}"
+              }
+            ],
+            "yAxis": {
+              "label": "tokens/min",
+              "scale": "LINEAR"
+            },
+            "chartOptions": {
+              "mode": "COLOR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 6,
+        "yPos": 19,
+        "width": 6,
+        "height": 5,
+        "widget": {
+          "title": "Requests by HTTP status code",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "timeSeriesFilter": {
+                    "filter": "metric.type=\"aiplatform.googleapis.com/semantic_governance/request_count\" resource.label.\"location\"=\"{{REGION}}\"",
+                    "aggregation": {
+                      "alignmentPeriod": "60s",
+                      "perSeriesAligner": "ALIGN_DELTA",
+                      "crossSeriesReducer": "REDUCE_SUM",
+                      "groupByFields": [
+                        "metric.label.\"status_code\""
+                      ]
+                    }
+                  }
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "${metric.labels.status_code}"
+              }
+            ],
+            "yAxis": {
+              "label": "requests/min",
+              "scale": "LINEAR"
+            },
+            "chartOptions": {
+              "mode": "COLOR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 9,
+        "yPos": 0,
+        "width": 3,
+        "height": 4,
+        "widget": {
+          "title": "Verdict distribution (ALLOW vs DENY)",
+          "pieChart": {
+            "chartType": "DONUT",
+            "showLabels": true,
+            "dataSets": [
+              {
+                "sliceNameTemplate": "${metric.labels.final_verdict}",
+                "timeSeriesQuery": {
+                  "timeSeriesFilter": {
+                    "filter": "metric.type=\"aiplatform.googleapis.com/semantic_governance/evaluation_count\" resource.label.\"location\"=\"{{REGION}}\"",
+                    "aggregation": {
+                      "alignmentPeriod": "60s",
+                      "perSeriesAligner": "ALIGN_DELTA",
+                      "crossSeriesReducer": "REDUCE_SUM",
+                      "groupByFields": [
+                        "metric.label.\"final_verdict\""
+                      ]
+                    }
+                  },
+                  "outputFullDuration": true
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "xPos": 0,
+        "yPos": 19,
+        "width": 6,
+        "height": 5,
+        "widget": {
+          "title": "Requests by egress type",
+          "pieChart": {
+            "chartType": "DONUT",
+            "showLabels": true,
+            "dataSets": [
+              {
+                "sliceNameTemplate": "${metric.labels.request_type}",
+                "timeSeriesQuery": {
+                  "timeSeriesFilter": {
+                    "filter": "metric.type=\"aiplatform.googleapis.com/semantic_governance/request_count\" resource.label.\"location\"=\"{{REGION}}\"",
+                    "aggregation": {
+                      "alignmentPeriod": "60s",
+                      "perSeriesAligner": "ALIGN_DELTA",
+                      "crossSeriesReducer": "REDUCE_SUM",
+                      "groupByFields": [
+                        "metric.label.\"request_type\""
+                      ]
+                    }
+                  },
+                  "outputFullDuration": true
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "xPos": 6,
+        "yPos": 14,
+        "width": 6,
+        "height": 5,
+        "widget": {
+          "title": "Evaluation latency distribution (buckets)",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum(increase(aiplatform_googleapis_com:semantic_governance_evaluation_latencies_bucket{le=\"+Inf\",location=\"{{REGION}}\"}[5m])) - sum(increase(aiplatform_googleapis_com:semantic_governance_evaluation_latencies_bucket{le=\"30000\",location=\"{{REGION}}\"}[5m]))"
+                },
+                "plotType": "STACKED_BAR",
+                "legendTemplate": ">30s",
+                "targetAxis": "Y1",
+                "minAlignmentPeriod": "300s"
+              },
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum(increase(aiplatform_googleapis_com:semantic_governance_evaluation_latencies_bucket{le=\"30000\",location=\"{{REGION}}\"}[5m])) - sum(increase(aiplatform_googleapis_com:semantic_governance_evaluation_latencies_bucket{le=\"5\",location=\"{{REGION}}\"}[5m]))"
+                },
+                "plotType": "STACKED_BAR",
+                "legendTemplate": "5-30s",
+                "targetAxis": "Y1",
+                "minAlignmentPeriod": "300s"
+              },
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum(increase(aiplatform_googleapis_com:semantic_governance_evaluation_latencies_bucket{le=\"5\",location=\"{{REGION}}\"}[5m])) - sum(increase(aiplatform_googleapis_com:semantic_governance_evaluation_latencies_bucket{le=\"1\",location=\"{{REGION}}\"}[5m]))"
+                },
+                "plotType": "STACKED_BAR",
+                "legendTemplate": "1-5s",
+                "targetAxis": "Y1",
+                "minAlignmentPeriod": "300s"
+              },
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum(increase(aiplatform_googleapis_com:semantic_governance_evaluation_latencies_bucket{le=\"1\",location=\"{{REGION}}\"}[5m]))"
+                },
+                "plotType": "STACKED_BAR",
+                "legendTemplate": "<=1s",
+                "targetAxis": "Y1",
+                "minAlignmentPeriod": "300s"
+              }
+            ],
+            "yAxis": {
+              "label": "evaluations/5min",
+              "scale": "LINEAR"
+            },
+            "chartOptions": {
+              "mode": "COLOR"
+            }
+          }
+        }
+      }
+    ]
+  }
+}

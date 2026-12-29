@@ -1,7 +1,11 @@
 # Agent Workforce Toolkit
 
 Open source tools for observing and governing AI agents on Google Cloud. Each
-component is a self-contained directory with its own README.
+component is a self-contained directory with its own README:
+
+-   [`agents-cli-extensions/semantic-governance/`](agents-cli-extensions/semantic-governance/):
+    `agents-cli sgp`, an agents-cli extension for Semantic Governance policies
+    on Agent Gateway.
 
 ## Contributing
 
