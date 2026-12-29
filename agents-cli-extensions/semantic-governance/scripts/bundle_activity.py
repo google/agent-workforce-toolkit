@@ -26,11 +26,11 @@ import datetime
 from typing import Any
 
 import metrics
-import verdicts
 from sgplib import context as ctx_mod
 from sgplib import discovery as disc
 from sgplib import logread
 from sgplib import policy_changes
+import verdicts
 
 WINDOW_DAYS = 7
 # A project that changed nothing this week still gets some history.
@@ -41,11 +41,6 @@ VERDICTS_PER_AGENT = 10
 
 def _iso(when: datetime.datetime) -> str:
   return when.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _log(project: str) -> str:
-  # No resource.type: entries moved from "global" to "generic_node".
-  return f'logName="projects/{project}/logs/{verdicts.LOG_ID}"'
 
 
 def _status(entry: dict[str, Any]) -> dict[str, Any]:
@@ -93,12 +88,13 @@ def _days_without_status(
   """Returns the UTC dates in the window with no rollout status entry."""
   missing = []
   today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+  status_log = logread.sgp_status_log_filter(ctx.project)
   for back in range(WINDOW_DAYS, -1, -1):
     start = today - datetime.timedelta(days=back)
     end = min(start + datetime.timedelta(days=1), now)
     found, err = logread.read_log(
         ctx,
-        f"{_log(ctx.project)} AND NOT jsonPayload.verdict:*"
+        f"{status_log} AND NOT jsonPayload.verdict:*"
         f' AND timestamp>="{_iso(start)}" AND timestamp<"{_iso(end)}"',
         1,
     )
@@ -110,12 +106,13 @@ def _days_without_status(
 def rollouts(ctx: ctx_mod.Context, now: datetime.datetime) -> dict[str, Any]:
   """Reports the latest rollout status and the policy sets rolled out."""
   since = _iso(now - datetime.timedelta(days=WINDOW_DAYS))
+  status_log = logread.sgp_status_log_filter(ctx.project)
   latest, err = logread.read_log(
-      ctx, f"{_log(ctx.project)} AND NOT jsonPayload.verdict:*", 1
+      ctx, f"{status_log} AND NOT jsonPayload.verdict:*", 1
   )
   if err:
     return {"error": err}
-  sets_filter = f"{_log(ctx.project)} AND jsonPayload.policyData:*"
+  sets_filter = f"{status_log} AND jsonPayload.policyData:*"
   entries, err = logread.read_log(
       ctx, f'{sets_filter} AND timestamp>="{since}"', _MAX_POLICY_SET_ENTRIES
   )

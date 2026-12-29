@@ -21,10 +21,10 @@ region, its networking, DNS<->PSC consistency, authz policies/extension, and
 Agent Registry binding.
 
 Usage:
-  agents-cli sgp assess --project=PROJECT --region=REGION
-                        [--gateway-name=NAME]
+  agents-cli sgp assess --project PROJECT --region REGION
+                        [--color | --no-color]
                         [--json]
-                        [--no-color]
+                        [--gateway-name GATEWAY_NAME]
                         [--support-bundle [PATH]]
 
 If --gateway-name is omitted, every Agent Gateway in the region is assessed.
@@ -52,14 +52,14 @@ import check_authz
 import check_dashboard
 import check_dns_psc
 import check_engine
-import check_iam
 import check_gateway_network
+import check_iam
 import check_policies
-import support_bundle
 from sgplib import context as ctx_mod
 from sgplib import discovery as disc
 from sgplib import report as report_mod
 from sgplib import runner
+import support_bundle
 
 _PROJECT_CHECKS: list[runner.ProjectCheckFn] = [
     check_apis.check_apis,
@@ -95,11 +95,12 @@ def _add_assess_args(parser: argparse.ArgumentParser) -> None:
       metavar="PATH",
       help=(
           "Generate a multi-file .zip support bundle archive containing the"
-          " human-readable summary, structured check findings, and all"
-          " discovered SGP topology state (engine, policies, agents, gateways)."
-          " Omit PATH to auto-generate a timestamped .zip filename in the"
-          " current directory, or pass '-' to emit a pasteable JSON bundle to"
-          " stdout."
+          " human-readable summary, structured check findings, discovered SGP"
+          " topology state (engine, policies, agents, gateways), Agent Registry"
+          " data, and recent activity over the past 7 days (policy changes,"
+          " rollout status, recent verdicts, and metrics). Omit PATH to"
+          " auto-generate a timestamped .zip filename in the current directory,"
+          " or pass '-' to emit a pasteable JSON bundle to stdout."
       ),
   )
 
