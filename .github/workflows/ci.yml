@@ -1,0 +1,158 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# CI for this repository. Each part (any piece of the repository that has
+# its own checks) has a test job that runs only when the part changed.
+# See .github/CI.md.
+
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  classify-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      semantic_governance: ${{ steps.classify.outputs.semantic_governance }}
+      coding_agents: ${{ steps.classify.outputs.coding_agents }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: classify
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        # One argument per part: <output>=<path>[,<path>...]. See .github/CI.md.
+        run: |
+          .github/scripts/classify-changes.sh \
+            semantic_governance=agents-cli-extensions/semantic-governance \
+            coding_agents=coding-agents,bring-your-own-telemetry
+
+  test-semantic-governance:
+    needs: classify-changes
+    if: needs.classify-changes.outputs.semantic_governance == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.14"]
+    defaults:
+      run:
+        working-directory: agents-cli-extensions/semantic-governance
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Unit tests
+        working-directory: agents-cli-extensions/semantic-governance/scripts
+        run: python -B -m unittest discover -s tests -p '*_test.py'
+      - name: Install format, lint, and type-check tools
+        if: matrix.python-version == '3.11'
+        run: pip install pyink==26.5.1 pylint==4.1.1 pyright==1.1.414
+      - name: Format check (pyink)
+        if: matrix.python-version == '3.11'
+        run: pyink --check scripts/
+      - name: Lint (pylint)
+        if: matrix.python-version == '3.11'
+        run: pylint --rcfile=.pylintrc scripts/
+      - name: Type check (pyright)
+        if: matrix.python-version == '3.11'
+        working-directory: agents-cli-extensions/semantic-governance/scripts
+        run: pyright
+
+  test-coding-agents:
+    needs: classify-changes
+    if: needs.classify-changes.outputs.coding_agents == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest supported Go and Node LTS, then the newest.
+        include:
+          - go: go.mod
+            node: 22
+          - go: 1.27.x
+            node: 24
+    defaults:
+      run:
+        working-directory: coding-agents
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        if: matrix.go == 'go.mod'
+        with:
+          go-version-file: coding-agents/go.mod
+          cache-dependency-path: coding-agents/go.sum
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        if: matrix.go != 'go.mod'
+        with:
+          go-version: ${{ matrix.go }}
+          cache-dependency-path: coding-agents/go.sum
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Format check (gofmt)
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "gofmt would change these files:"
+            echo "$unformatted"
+            gofmt -d .
+            exit 1
+          fi
+      - name: Vet (go vet)
+        run: go vet ./...
+      - name: Go tests, race detector, 100% coverage
+        # Not from the test cache: the release test reads files Go doesn't
+        # track, through release.sh.
+        env:
+          GOFLAGS: -count=1
+        run: scripts/check-coverage.sh
+      - name: Mod tests, 100% coverage
+        working-directory: coding-agents/claude-code
+        run: npm test
+      - name: opencode plugin tests, 100% coverage
+        working-directory: coding-agents/opencode
+        run: npm test
+
+  # The one check to mark as required. It passes when every job it needs
+  # passed or was skipped, and fails otherwise.
+  report-result:
+    needs: [classify-changes, test-semantic-governance, test-coding-agents]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "job results: $RESULTS"
+          for result in $RESULTS; do
+            case "$result" in
+              success | skipped) ;;
+              *) exit 1 ;;
+            esac
+          done
