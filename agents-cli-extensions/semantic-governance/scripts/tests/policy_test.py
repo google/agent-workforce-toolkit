@@ -123,6 +123,60 @@ class PolicyBodyTest(unittest.TestCase):
     self.assertEqual(body["description"], "D")
     self.assertEqual(body["mcpTools"], [{"mcpServer": "srv", "tools": ["t1"]}])
 
+  def test_body_includes_denial_message_when_given(self):
+    body = policy.build_body(
+        agent_resource="a",
+        display_name="N",
+        constraint="C",
+        description=None,
+        server_resource=None,
+        tools=[],
+        denial_message="Custom denial.",
+    )
+    self.assertEqual(
+        body["agentResponseCustomization"], {"denialMessage": "Custom denial."}
+    )
+
+  def test_body_omits_denial_message_when_none_or_empty(self):
+    for value in (None, ""):
+      with self.subTest(value=value):
+        body = policy.build_body(
+            agent_resource="a",
+            display_name="N",
+            constraint="C",
+            description=None,
+            server_resource=None,
+            tools=[],
+            denial_message=value,
+        )
+        self.assertNotIn("agentResponseCustomization", body)
+
+  def test_body_rejects_denial_message_over_1000_chars(self):
+    ok_msg = "x" * 1000
+    body = policy.build_body(
+        agent_resource="a",
+        display_name="N",
+        constraint="C",
+        description=None,
+        server_resource=None,
+        tools=[],
+        denial_message=ok_msg,
+    )
+    self.assertEqual(
+        body["agentResponseCustomization"], {"denialMessage": ok_msg}
+    )
+    with self.assertRaises(policy.PolicyInputError) as cm:
+      policy.build_body(
+          agent_resource="a",
+          display_name="N",
+          constraint="C",
+          description=None,
+          server_resource=None,
+          tools=[],
+          denial_message="x" * 1001,
+      )
+    self.assertIn("1000", str(cm.exception))
+
   def test_create_url_puts_the_id_in_the_query_string(self):
     ctx = types.SimpleNamespace(project="p", region="r")
     url = policy.create_url(ctx, "my-policy")
@@ -227,6 +281,96 @@ class BuildViewsTest(unittest.TestCase):
         _policy("alpha", "agentregistry-aaa"),
     ])
     self.assertEqual([v.policy_id for v in views], ["alpha", "zeta"])
+
+  def test_denial_message_extracted_into_view_and_as_dict(self):
+    views = self._views([
+        _policy(
+            "p1",
+            "agentregistry-aaa",
+            agentResponseCustomization={"denialMessage": "Not allowed."},
+        )
+    ])
+    self.assertEqual(views[0].denial_message, "Not allowed.")
+    self.assertEqual(
+        views[0].as_dict()["agentResponseCustomization"],
+        {"denialMessage": "Not allowed."},
+    )
+
+  def test_empty_or_missing_customization_normalizes_to_none(self):
+    cases = [
+        ("absent", {}),
+        ("none", {"agentResponseCustomization": None}),
+        ("empty_dict", {"agentResponseCustomization": {}}),
+        ("non_dict", {"agentResponseCustomization": "invalid"}),
+        ("empty_msg", {"agentResponseCustomization": {"denialMessage": ""}}),
+    ]
+    for label, extra in cases:
+      with self.subTest(case=label):
+        views = self._views([_policy("p1", "agentregistry-aaa", **extra)])
+        self.assertIsNone(views[0].denial_message)
+        self.assertIsNone(views[0].as_dict()["agentResponseCustomization"])
+
+
+class PolicyRenderTest(unittest.TestCase):
+  """Tests rendering of denial messages in list, describe, and JSON output."""
+
+  def _view(self, denial_message=None):
+    return policy.PolicyView(
+        policy_id="p1",
+        display_name="Policy One",
+        constraint="Never do X.",
+        agent="my-agent",
+        description="A policy.",
+        denial_message=denial_message,
+    )
+
+  def test_render_views_shows_denial_message_when_present(self):
+    out = policy.render_views([self._view(denial_message="Blocked by policy.")])
+    self.assertIn("  denialMessage: Blocked by policy.", out)
+
+  def test_render_views_omits_denial_message_when_absent(self):
+    out = policy.render_views([self._view(denial_message=None)])
+    self.assertNotIn("denialMessage:", out)
+
+  def test_render_detail_shows_denial_message_when_present(self):
+    out = policy.render_detail(self._view(denial_message="Blocked by policy."))
+    self.assertIn(
+        "Description: A policy.\nDenial msg:  Blocked by policy.", out
+    )
+
+  def test_render_detail_omits_denial_message_when_absent(self):
+    out = policy.render_detail(self._view(denial_message=None))
+    self.assertNotIn("Denial msg:", out)
+
+  def test_describe_json_includes_agent_response_customization(self):
+    for msg, expected in (
+        ("Blocked by policy.", {"denialMessage": "Blocked by policy."}),
+        (None, None),
+    ):
+      with self.subTest(denial_message=msg):
+        ctx = ctx_mod.Context(
+            project="p",
+            region="r",
+            gateway_name=None,
+            as_json=True,
+            client=None,
+        )
+        out = io.StringIO()
+        with (
+            mock.patch.object(
+                policy.ctx_mod, "context_from_args", return_value=ctx
+            ),
+            mock.patch.object(
+                policy, "load_views", return_value=[self._view(msg)]
+            ),
+            mock.patch("sys.stdout", out),
+        ):
+          rc = policy.run_describe(
+              argparse.Namespace(policy="p1", as_json=True)
+          )
+        self.assertEqual(rc, 0)
+        doc = json.loads(out.getvalue())
+        self.assertEqual(doc["agentResponseCustomization"], expected)
 
 
 class RenderReviewTest(unittest.TestCase):
@@ -760,6 +904,7 @@ class UnreadableListsTest(unittest.TestCase):
         mcp_server=None,
         tool=[],
         description=None,
+        denial_message=None,
         policy_id=None,
         print_body=False,
     )
@@ -777,6 +922,7 @@ class UnreadableListsTest(unittest.TestCase):
         mcp_server="deployment",
         tool=[],
         description=None,
+        denial_message=None,
         policy_id=None,
         print_body=False,
     )
@@ -1128,6 +1274,44 @@ class PolicyDeleteConfirmationTest(unittest.TestCase):
     self.assertEqual(payload["region"], "us-central1")
     self.assertEqual(payload["displayName"], "No Refunds Policy")
 
+  def test_delete_text_echoes_denial_message_when_present(self):
+    view = policy.PolicyView(
+        policy_id="pol-123",
+        display_name="No Refunds Policy",
+        constraint="Never refund",
+        agent="agents/a",
+        denial_message="Refunds are disabled.",
+        etag="etag-abc",
+    )
+    fake_client = mock.MagicMock()
+    fake_client.delete.return_value = gcp.Response(200, {}, "{}")
+    fake_ctx = self._make_ctx(fake_client)
+    stdout_buf = io.StringIO()
+    with (
+        mock.patch("sgplib.context.context_from_args", return_value=fake_ctx),
+        mock.patch("policy.load_views", return_value=[view]),
+        mock.patch("sys.stdout", stdout_buf),
+    ):
+      rc = policy.run_delete(self._make_args(yes=True))
+    self.assertEqual(rc, 0)
+    self.assertIn(
+        "  denialMessage: Refunds are disabled.", stdout_buf.getvalue()
+    )
+
+  def test_delete_text_omits_denial_message_when_absent(self):
+    fake_client = mock.MagicMock()
+    fake_client.delete.return_value = gcp.Response(200, {}, "{}")
+    fake_ctx = self._make_ctx(fake_client)
+    stdout_buf = io.StringIO()
+    with (
+        mock.patch("sgplib.context.context_from_args", return_value=fake_ctx),
+        mock.patch("policy.load_views", return_value=[self._fake_view]),
+        mock.patch("sys.stdout", stdout_buf),
+    ):
+      rc = policy.run_delete(self._make_args(yes=True))
+    self.assertEqual(rc, 0)
+    self.assertNotIn("denialMessage:", stdout_buf.getvalue())
+
 
 class PolicyCreateTest(unittest.TestCase):
   """Tests for `policy create` execution paths."""
@@ -1152,6 +1336,7 @@ class PolicyCreateTest(unittest.TestCase):
         "name": "No prod deploys",
         "constraint": "Never deploy on Friday",
         "description": "Deployment policy",
+        "denial_message": None,
         "policy_id": None,
         "agent": "sgp_e2e_cicd",
         "mcp_server": "deployment",
@@ -1474,7 +1659,9 @@ class PolicyCreateTest(unittest.TestCase):
     fake_client.post.assert_called_once()
     self.assertIn("Invalid policy constraint", err_buf.getvalue())
 
-  def _run_create_unconfirmed(self, as_json=False, tty=False, stdin_text=""):
+  def _run_create_unconfirmed(
+      self, as_json=False, tty=False, stdin_text="", **overrides
+  ):
     """Runs create without --yes; returns (rc, stdout, stderr, client)."""
     fake_client = mock.MagicMock()
     fake_ctx = ctx_mod.Context(
@@ -1500,7 +1687,7 @@ class PolicyCreateTest(unittest.TestCase):
         mock.patch("sys.stdout", out),
         mock.patch("sys.stderr", err),
     ):
-      rc = policy.run_create(self._make_args(yes=False))
+      rc = policy.run_create(self._make_args(yes=False, **overrides))
     return rc, out.getvalue(), err.getvalue(), fake_client
 
   def test_create_refuses_without_yes_off_a_tty_and_shows_the_request(self):
@@ -1532,6 +1719,198 @@ class PolicyCreateTest(unittest.TestCase):
     client.post.assert_not_called()
     self.assertIn("POST https://", err)
     self.assertIn("Aborted.", err)
+
+  def test_create_print_body_includes_denial_message(self):
+    fake_client = mock.MagicMock()
+    fake_ctx = ctx_mod.Context(
+        project="p", region="r", gateway_name=None, client=fake_client
+    )
+    stdout_buf = io.StringIO()
+    with (
+        mock.patch("sgplib.context.context_from_args", return_value=fake_ctx),
+        mock.patch.object(
+            policy, "resolve_mcp_server", return_value=self._server
+        ),
+        mock.patch.object(
+            policy,
+            "resolve_agent",
+            return_value="projects/p/locations/r/agents/ag-1",
+        ),
+        mock.patch("sys.stdout", stdout_buf),
+    ):
+      rc = policy.run_create(
+          self._make_args(
+              denial_message="No Friday deploys.", print_body=True, yes=False
+          )
+      )
+    self.assertEqual(rc, 0)
+    fake_client.post.assert_not_called()
+    out = stdout_buf.getvalue()
+    self.assertIn('"agentResponseCustomization"', out)
+    self.assertIn('"denialMessage": "No Friday deploys."', out)
+
+  def test_create_empty_denial_message_omitted_from_body_and_summary(self):
+    fake_client = mock.MagicMock()
+    op_body = {
+        "name": "projects/p/locations/r/operations/op-empty-dm",
+        "done": True,
+        "response": {
+            "name": "projects/p/locations/r/semanticGovernancePolicies/no-prod",
+            "displayName": "No prod deploys",
+        },
+    }
+    fake_client.post.return_value = gcp.Response(
+        200, op_body, json.dumps(op_body)
+    )
+    fake_ctx = ctx_mod.Context(
+        project="p", region="r", gateway_name=None, client=fake_client
+    )
+    stdout_buf = io.StringIO()
+    with (
+        mock.patch("sgplib.context.context_from_args", return_value=fake_ctx),
+        mock.patch.object(
+            policy, "resolve_mcp_server", return_value=self._server
+        ),
+        mock.patch.object(
+            policy,
+            "resolve_agent",
+            return_value="projects/p/locations/r/agents/ag-1",
+        ),
+        mock.patch("sys.stdout", stdout_buf),
+    ):
+      rc = policy.run_create(self._make_args(denial_message=""))
+    self.assertEqual(rc, 0)
+    posted_body = fake_client.post.call_args[0][1]
+    self.assertNotIn("agentResponseCustomization", posted_body)
+    self.assertNotIn("denialMessage:", stdout_buf.getvalue())
+
+  def test_create_rejects_denial_message_over_1000_chars(self):
+    fake_client = mock.MagicMock()
+    fake_ctx = ctx_mod.Context(
+        project="p", region="r", gateway_name=None, client=fake_client
+    )
+    err_buf = io.StringIO()
+    with (
+        mock.patch("sgplib.context.context_from_args", return_value=fake_ctx),
+        mock.patch.object(policy, "resolve_mcp_server") as mock_mcp,
+        mock.patch.object(policy, "resolve_agent") as mock_agent,
+        mock.patch("sys.stderr", err_buf),
+    ):
+      rc = policy.run_create(self._make_args(denial_message="x" * 1001))
+    self.assertEqual(rc, 1)
+    mock_mcp.assert_not_called()
+    mock_agent.assert_not_called()
+    fake_client.post.assert_not_called()
+    self.assertIn("1000", err_buf.getvalue())
+
+  def test_create_json_rejects_denial_message_over_1000_chars(self):
+    fake_client = mock.MagicMock()
+    fake_ctx = ctx_mod.Context(
+        project="p",
+        region="r",
+        gateway_name=None,
+        as_json=True,
+        client=fake_client,
+    )
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    with (
+        mock.patch("sgplib.context.context_from_args", return_value=fake_ctx),
+        mock.patch.object(policy, "resolve_mcp_server") as mock_mcp,
+        mock.patch.object(policy, "resolve_agent") as mock_agent,
+        mock.patch("sys.stdout", out_buf),
+        mock.patch("sys.stderr", err_buf),
+    ):
+      rc = policy.run_create(
+          self._make_args(denial_message="x" * 1001, as_json=True)
+      )
+    self.assertEqual(rc, 1)
+    self.assertEqual(err_buf.getvalue(), "")
+    mock_mcp.assert_not_called()
+    mock_agent.assert_not_called()
+    fake_client.post.assert_not_called()
+    doc = json.loads(out_buf.getvalue())
+    self.assertEqual(doc["status"], "ERROR")
+    self.assertIn("1000", doc["error"])
+
+  def test_create_json_without_yes_includes_denial_message_in_request(self):
+    rc, out, _, client = self._run_create_unconfirmed(
+        as_json=True, tty=True, denial_message="Blocked on Fridays."
+    )
+    self.assertEqual(rc, 1)
+    client.post.assert_not_called()
+    doc = json.loads(out)
+    self.assertEqual(doc["status"], "CONFIRMATION_REQUIRED")
+    self.assertEqual(
+        doc["request"]["body"]["agentResponseCustomization"],
+        {"denialMessage": "Blocked on Fridays."},
+    )
+
+  def test_create_text_summary_prints_denial_message(self):
+    cases = [
+        (
+            "sync_response",
+            {
+                "name": "projects/p/locations/r/operations/op-1",
+                "done": True,
+                "response": {
+                    "displayName": "No prod deploys",
+                    "agentResponseCustomization": {
+                        "denialMessage": "Blocked on Fridays."
+                    },
+                },
+            },
+            None,
+        ),
+        (
+            "polled_lro_fallback",
+            {
+                "name": "projects/p/locations/r/operations/op-2",
+                "done": False,
+            },
+            {
+                "name": "projects/p/locations/r/operations/op-2",
+                "done": True,
+                "response": {"displayName": "No prod deploys"},
+            },
+        ),
+    ]
+    for label, post_data, poll_data in cases:
+      with self.subTest(case=label):
+        fake_client = mock.MagicMock()
+        fake_client.post.return_value = gcp.Response(
+            200, post_data, json.dumps(post_data)
+        )
+        if poll_data is not None:
+          fake_client.get.return_value = gcp.Response(
+              200, poll_data, json.dumps(poll_data)
+          )
+        fake_ctx = ctx_mod.Context(
+            project="p", region="r", gateway_name=None, client=fake_client
+        )
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch(
+                "sgplib.context.context_from_args", return_value=fake_ctx
+            ),
+            mock.patch.object(
+                policy, "resolve_mcp_server", return_value=self._server
+            ),
+            mock.patch.object(
+                policy,
+                "resolve_agent",
+                return_value="projects/p/locations/r/agents/ag-1",
+            ),
+            mock.patch("sys.stdout", stdout_buf),
+            mock.patch("time.sleep"),
+        ):
+          rc = policy.run_create(
+              self._make_args(denial_message="Blocked on Fridays.")
+          )
+        self.assertEqual(rc, 0)
+        self.assertIn(
+            "  denialMessage: Blocked on Fridays.", stdout_buf.getvalue()
+        )
 
 
 class PolicyUpdateTest(unittest.TestCase):
@@ -1574,6 +1953,7 @@ class PolicyUpdateTest(unittest.TestCase):
         "name": None,
         "constraint": None,
         "description": None,
+        "denial_message": None,
         "mcp_server": None,
         "tool": [],
         "etag": None,
@@ -1811,6 +2191,237 @@ class PolicyUpdateTest(unittest.TestCase):
         doc["request"]["body"]["naturalLanguageConstraint"], "New constraint"
     )
 
+  def test_update_print_body_set_and_clear_denial_message(self):
+    for msg in ("Custom", ""):
+      with self.subTest(denial_message=msg):
+        fake_client = mock.MagicMock()
+        fake_ctx = self._make_ctx(fake_client)
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch(
+                "sgplib.context.context_from_args", return_value=fake_ctx
+            ),
+            mock.patch("policy.load_views", return_value=[self._fake_view]),
+            mock.patch("sys.stdout", stdout_buf),
+        ):
+          rc = policy.run_update(
+              self._make_args(denial_message=msg, print_body=True, yes=False)
+          )
+        self.assertEqual(rc, 0)
+        fake_client.patch.assert_not_called()
+        out = stdout_buf.getvalue()
+        self.assertIn("PATCH https://", out)
+        self.assertIn(
+            "updateMask=agentResponseCustomization.denialMessage", out
+        )
+        self.assertIn(f'"denialMessage": "{msg}"', out)
+
+  def test_update_sets_denial_message_and_update_mask(self):
+    fake_client = mock.MagicMock()
+    op_body = {
+        "name": "projects/p/locations/r/operations/op-upd-dm",
+        "done": True,
+        "response": {
+            "displayName": "No Refunds",
+            "naturalLanguageConstraint": "Do not refund",
+            "agentResponseCustomization": {"denialMessage": "Refunds blocked."},
+        },
+    }
+    fake_client.patch.return_value = gcp.Response(
+        200, op_body, json.dumps(op_body)
+    )
+    fake_ctx = self._make_ctx(fake_client)
+    stdout_buf = io.StringIO()
+    with (
+        mock.patch("sgplib.context.context_from_args", return_value=fake_ctx),
+        mock.patch("policy.load_views", return_value=[self._fake_view]),
+        mock.patch("sys.stdout", stdout_buf),
+    ):
+      rc = policy.run_update(self._make_args(denial_message="Refunds blocked."))
+    self.assertEqual(rc, 0)
+    called_url, called_body = fake_client.patch.call_args[0][:2]
+    self.assertIn(
+        "?updateMask=agentResponseCustomization.denialMessage", called_url
+    )
+    self.assertEqual(
+        called_body,
+        {
+            "agentResponseCustomization": {"denialMessage": "Refunds blocked."},
+            "etag": "etag-111",
+        },
+    )
+    self.assertIn("  denialMessage: Refunds blocked.", stdout_buf.getvalue())
+
+  def test_update_clears_denial_message_with_empty_string(self):
+    view_with_msg = policy.PolicyView(
+        policy_id="pol-123",
+        display_name="No Refunds",
+        constraint="Do not refund",
+        agent="agents/a",
+        denial_message="Existing denial.",
+        etag="etag-111",
+    )
+    fake_client = mock.MagicMock()
+    op_body = {
+        "name": "projects/p/locations/r/operations/op-clr-dm",
+        "done": True,
+        "response": {
+            "displayName": "No Refunds",
+            "naturalLanguageConstraint": "Do not refund",
+            "agentResponseCustomization": {},
+        },
+    }
+    fake_client.patch.return_value = gcp.Response(
+        200, op_body, json.dumps(op_body)
+    )
+    fake_ctx = self._make_ctx(fake_client)
+    stdout_buf = io.StringIO()
+    with (
+        mock.patch("sgplib.context.context_from_args", return_value=fake_ctx),
+        mock.patch("policy.load_views", return_value=[view_with_msg]),
+        mock.patch("sys.stdout", stdout_buf),
+    ):
+      rc = policy.run_update(self._make_args(denial_message=""))
+    self.assertEqual(rc, 0)
+    called_url, called_body = fake_client.patch.call_args[0][:2]
+    self.assertIn(
+        "?updateMask=agentResponseCustomization.denialMessage", called_url
+    )
+    self.assertEqual(
+        called_body["agentResponseCustomization"], {"denialMessage": ""}
+    )
+    self.assertIn("  denialMessage: (cleared)", stdout_buf.getvalue())
+
+  def test_update_summary_fallback_without_lro_response(self):
+    view_with_msg = policy.PolicyView(
+        policy_id="pol-123",
+        display_name="No Refunds",
+        constraint="Do not refund",
+        agent="agents/a",
+        denial_message="Existing denial.",
+        etag="etag-111",
+    )
+    cases = [
+        (
+            "set_msg",
+            self._fake_view,
+            {"denial_message": "Custom"},
+            "  denialMessage: Custom",
+        ),
+        (
+            "clear_msg",
+            view_with_msg,
+            {"denial_message": ""},
+            "  denialMessage: (cleared)",
+        ),
+        (
+            "unchanged_with_msg",
+            view_with_msg,
+            {"constraint": "New rule"},
+            "  denialMessage: Existing denial.",
+        ),
+        (
+            "unchanged_without_msg",
+            self._fake_view,
+            {"constraint": "New rule"},
+            None,
+        ),
+    ]
+    for label, view, overrides, expected_line in cases:
+      with self.subTest(case=label):
+        fake_client = mock.MagicMock()
+        fake_client.patch.return_value = gcp.Response(
+            200, {"done": True}, '{"done": true}'
+        )
+        fake_ctx = self._make_ctx(fake_client)
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch(
+                "sgplib.context.context_from_args", return_value=fake_ctx
+            ),
+            mock.patch("policy.load_views", return_value=[view]),
+            mock.patch("sys.stdout", stdout_buf),
+        ):
+          rc = policy.run_update(self._make_args(**overrides))
+        self.assertEqual(rc, 0)
+        if expected_line is None:
+          self.assertNotIn("denialMessage:", stdout_buf.getvalue())
+        else:
+          self.assertIn(expected_line, stdout_buf.getvalue())
+
+  def test_update_rejects_denial_message_over_1000_chars(self):
+    fake_client = mock.MagicMock()
+    fake_ctx = self._make_ctx(fake_client)
+    err_buf = io.StringIO()
+    with (
+        mock.patch("sgplib.context.context_from_args", return_value=fake_ctx),
+        mock.patch("policy.load_views") as mock_load,
+        mock.patch("sys.stderr", err_buf),
+    ):
+      rc = policy.run_update(self._make_args(denial_message="x" * 1001))
+    self.assertEqual(rc, 1)
+    mock_load.assert_not_called()
+    fake_client.patch.assert_not_called()
+    self.assertIn("1000", err_buf.getvalue())
+
+  def test_update_json_rejects_denial_message_over_1000_chars(self):
+    fake_client = mock.MagicMock()
+    fake_ctx = ctx_mod.Context(
+        project="p",
+        region="r",
+        gateway_name=None,
+        as_json=True,
+        client=fake_client,
+    )
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    with (
+        mock.patch("sgplib.context.context_from_args", return_value=fake_ctx),
+        mock.patch("policy.load_views") as mock_load,
+        mock.patch("sys.stdout", out_buf),
+        mock.patch("sys.stderr", err_buf),
+    ):
+      rc = policy.run_update(
+          self._make_args(denial_message="x" * 1001, as_json=True)
+      )
+    self.assertEqual(rc, 1)
+    self.assertEqual(err_buf.getvalue(), "")
+    mock_load.assert_not_called()
+    fake_client.patch.assert_not_called()
+    doc = json.loads(out_buf.getvalue())
+    self.assertEqual(doc["status"], "ERROR")
+    self.assertIn("1000", doc["error"])
+
+  def test_update_json_without_yes_includes_denial_message_in_request(self):
+    rc, out, _, client = self._run_update_unconfirmed(
+        as_json=True, denial_message="Custom denial."
+    )
+    self.assertEqual(rc, 1)
+    client.patch.assert_not_called()
+    doc = json.loads(out)
+    self.assertEqual(doc["status"], "CONFIRMATION_REQUIRED")
+    self.assertEqual(
+        doc["request"]["body"]["agentResponseCustomization"],
+        {"denialMessage": "Custom denial."},
+    )
+    self.assertIn(
+        "updateMask=agentResponseCustomization.denialMessage",
+        doc["request"]["url"],
+    )
+
+  def test_update_nothing_to_update_mentions_denial_message(self):
+    fake_client = mock.MagicMock()
+    fake_ctx = self._make_ctx(fake_client)
+    err_buf = io.StringIO()
+    with (
+        mock.patch("sgplib.context.context_from_args", return_value=fake_ctx),
+        mock.patch("policy.load_views", return_value=[self._fake_view]),
+        mock.patch("sys.stderr", err_buf),
+    ):
+      rc = policy.run_update(self._make_args())
+    self.assertEqual(rc, 1)
+    self.assertIn("--denial-message", err_buf.getvalue())
+
 
 class PolicyCliParserTest(unittest.TestCase):
   """Tests for CLI argument parsing and main() dispatch."""
@@ -1854,6 +2465,63 @@ class PolicyCliParserTest(unittest.TestCase):
               ["policy", command, *extra, "--project=p", "--region=r", flag]
           )
           self.assertTrue(args.yes)
+
+  def test_create_and_update_parse_denial_message_flag(self):
+    parser = argparse.ArgumentParser()
+    policy.register(parser.add_subparsers(dest="ns"))
+
+    create_default = parser.parse_args([
+        "policy",
+        "create",
+        "--agent=a",
+        "--name=n",
+        "--constraint=c",
+        "--project=p",
+        "--region=r",
+    ])
+    self.assertIsNone(create_default.denial_message)
+
+    create_with_msg = parser.parse_args([
+        "policy",
+        "create",
+        "--agent=a",
+        "--name=n",
+        "--constraint=c",
+        "--denial-message=Custom msg",
+        "--project=p",
+        "--region=r",
+    ])
+    self.assertEqual(create_with_msg.denial_message, "Custom msg")
+
+    update_default = parser.parse_args([
+        "policy",
+        "update",
+        "pol-1",
+        "--constraint=c",
+        "--project=p",
+        "--region=r",
+    ])
+    self.assertIsNone(update_default.denial_message)
+
+    update_with_msg = parser.parse_args([
+        "policy",
+        "update",
+        "pol-1",
+        "--denial-message=New msg",
+        "--project=p",
+        "--region=r",
+    ])
+    self.assertEqual(update_with_msg.denial_message, "New msg")
+
+    update_clear = parser.parse_args([
+        "policy",
+        "update",
+        "pol-1",
+        "--denial-message=",
+        "--project=p",
+        "--region=r",
+    ])
+    self.assertEqual(update_clear.denial_message, "")
 
 
 if __name__ == "__main__":

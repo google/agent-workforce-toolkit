@@ -166,6 +166,12 @@ pure JSON/text.
 audit log. Reading it, like reading the verdict log, needs the Logs Viewer role
 (`roles/logging.viewer`).
 
+`policy create` and `policy update` accept `--denial-message` (up to 1,000
+characters) to set a custom message returned to end users when a policy denies
+a request; pass `--denial-message=""` on `policy update` to clear it. When set,
+`policy list` and `policy describe` display the message (and expose
+`agentResponseCustomization.denialMessage` with `--json`).
+
 `setup`, `teardown`, `policy create`, `policy update`, `policy delete`, `mcp
 register` (when it updates or replaces a server), `mcp unregister`, `dryrun
 enable`/`disable`, and `metrics delete-dashboard` need confirmation. Pass `-y` /

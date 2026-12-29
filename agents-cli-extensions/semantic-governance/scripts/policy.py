@@ -62,6 +62,30 @@ class PolicyInputError(Exception):
   """A caller-supplied value that is wrong before any request is sent."""
 
 
+MAX_DENIAL_MESSAGE_LEN = 1000
+
+
+def _validate_denial_message(denial_message: str | None) -> None:
+  """Validates the custom denial message length against the API limit."""
+  if (
+      denial_message is not None
+      and len(denial_message) > MAX_DENIAL_MESSAGE_LEN
+  ):
+    raise PolicyInputError(
+        f"Denial message must be at most {MAX_DENIAL_MESSAGE_LEN} characters"
+        f" (got {len(denial_message)})."
+    )
+
+
+def _extract_denial_message(pol: dict[str, Any]) -> str | None:
+  """Extracts a non-empty custom denial message from a policy REST object."""
+  customization = pol.get("agentResponseCustomization")
+  if not isinstance(customization, dict):
+    return None
+  msg = customization.get("denialMessage")
+  return msg if isinstance(msg, str) and msg else None
+
+
 class ListUnavailableError(Exception):
   """A list this command depends on could not be read from the API."""
 
@@ -152,6 +176,7 @@ def build_body(
     description: str | None,
     server_resource: str | None,
     tools: list[str],
+    denial_message: str | None = None,
 ) -> dict[str, Any]:
   """Assembles the SemanticGovernancePolicy request body.
 
@@ -165,11 +190,16 @@ def build_body(
     description: Optional description.
     server_resource: `mcpServers/{uuid}` name, or None for agent-wide.
     tools: Tool names to scope to; empty means every tool on the server.
+    denial_message: Optional custom denial message (max 1000 characters).
 
   Returns:
     The request body.
+
+  Raises:
+    PolicyInputError: If tools were given without a server or the denial
+      message exceeds the maximum length.
   """
-  # TODO: support agentResponseCustomization.denialMessage
+  _validate_denial_message(denial_message)
   body: dict[str, Any] = {
       "displayName": display_name,
       "naturalLanguageConstraint": constraint,
@@ -177,6 +207,8 @@ def build_body(
   }
   if description:
     body["description"] = description
+  if denial_message:
+    body["agentResponseCustomization"] = {"denialMessage": denial_message}
   mcp_tools = build_mcp_tools(server_resource, tools)
   if mcp_tools:
     body["mcpTools"] = mcp_tools
@@ -207,6 +239,7 @@ class PolicyView:
   agent: str
   scope: list[ScopeEntry] = dataclasses.field(default_factory=list)
   description: str | None = None
+  denial_message: str | None = None
   create_time: str | None = None
   update_time: str | None = None
   etag: str | None = None
@@ -223,6 +256,11 @@ class PolicyView:
         "agentResource": self.agent_resource,
         "scope": [s.label for s in self.scope],
         "description": self.description,
+        "agentResponseCustomization": (
+            {"denialMessage": self.denial_message}
+            if self.denial_message
+            else None
+        ),
         "createTime": self.create_time,
         "updateTime": self.update_time,
         "etag": self.etag,
@@ -278,6 +316,7 @@ def build_views(
             agent=agent_names.get(agent_id, agent_id or "(none)"),
             scope=scope,
             description=pol.get("description"),
+            denial_message=_extract_denial_message(pol),
             create_time=pol.get("createTime"),
             update_time=pol.get("updateTime"),
             etag=pol.get("etag"),
@@ -645,6 +684,8 @@ def render_views(views: list[PolicyView]) -> str:
     out.append(f"  constraint: {view.constraint}")
     if view.description:
       out.append(f"  description: {view.description}")
+    if view.denial_message:
+      out.append(f"  denialMessage: {view.denial_message}")
     out.append("")
   return "\n".join(out).rstrip()
 
@@ -699,6 +740,8 @@ def render_detail(view: PolicyView) -> str:
   ]
   if view.description:
     lines.append(f"Description: {view.description}")
+  if view.denial_message:
+    lines.append(f"Denial msg:  {view.denial_message}")
   lines += [
       f"Created:     {view.create_time or '--'}",
       f"Updated:     {view.update_time or '--'}",
@@ -871,6 +914,8 @@ def run_delete(args: argparse.Namespace) -> int:
   print(f"  agent:       {match.agent}")
   print(f"  scope:       {_scope_label(match)}")
   print(f"  constraint:  {match.constraint}")
+  if match.denial_message:
+    print(f"  denialMessage: {match.denial_message}")
   return 0
 
 
@@ -1023,6 +1068,13 @@ def _add_create_args(parser: argparse.ArgumentParser) -> None:
   )
   parser.add_argument("--description", help="Optional policy description.")
   parser.add_argument(
+      "--denial-message",
+      help=(
+          "Optional custom message shown to end users when this policy denies"
+          f" a request (max {MAX_DENIAL_MESSAGE_LEN} characters)."
+      ),
+  )
+  parser.add_argument(
       "--policy-id",
       help="Resource id for the policy. Defaults to a slug of --name.",
   )
@@ -1060,6 +1112,7 @@ def run_create(args: argparse.Namespace) -> int:
           " with a lowercase letter, and contain only lowercase letters,"
           " digits, and hyphens (not ending in a hyphen)."
       )
+    _validate_denial_message(args.denial_message)
     server = resolve_mcp_server(ctx, args.mcp_server, args.tool)
     agent_resource = resolve_agent(ctx, args.agent)
     body = build_body(
@@ -1069,6 +1122,7 @@ def run_create(args: argparse.Namespace) -> int:
         description=args.description,
         server_resource=server.resource if server else None,
         tools=args.tool,
+        denial_message=args.denial_message,
     )
   except PolicyInputError as e:
     return ctx_mod.print_error(ctx.as_json, str(e))
@@ -1125,6 +1179,9 @@ def run_create(args: argparse.Namespace) -> int:
     scope = ", ".join(args.tool) if args.tool else "all tools"
     print(f"  scope:       {args.mcp_server} ({scope})")
   print(f"  constraint:  {args.constraint}")
+  denial_msg = _extract_denial_message(created) or (args.denial_message or None)
+  if denial_msg:
+    print(f"  denialMessage: {denial_msg}")
   return 0
 
 
@@ -1205,6 +1262,13 @@ def _add_update_args(parser: argparse.ArgumentParser) -> None:
   )
   parser.add_argument("--description", help="New policy description.")
   parser.add_argument(
+      "--denial-message",
+      help=(
+          "New custom denial message"
+          f" (max {MAX_DENIAL_MESSAGE_LEN} characters, or '' to clear)."
+      ),
+  )
+  parser.add_argument(
       "--mcp-server",
       help="Scope the policy to this MCP server (or '' to remove scope).",
   )
@@ -1237,6 +1301,10 @@ def _add_update_args(parser: argparse.ArgumentParser) -> None:
 def run_update(args: argparse.Namespace) -> int:
   """Updates fields on an existing policy."""
   ctx = ctx_mod.context_from_args(args)
+  try:
+    _validate_denial_message(args.denial_message)
+  except PolicyInputError as e:
+    return ctx_mod.print_error(ctx.as_json, str(e))
   views = load_views(ctx)
   wanted = args.policy
   match = _find_policy(views, wanted)
@@ -1255,6 +1323,9 @@ def run_update(args: argparse.Namespace) -> int:
   if args.description is not None:
     body["description"] = args.description
     update_mask.append("description")
+  if args.denial_message is not None:
+    body["agentResponseCustomization"] = {"denialMessage": args.denial_message}
+    update_mask.append("agentResponseCustomization.denialMessage")
 
   if args.mcp_server is not None:
     if _clears_scope(args.mcp_server):
@@ -1275,7 +1346,7 @@ def run_update(args: argparse.Namespace) -> int:
     return ctx_mod.print_error(
         ctx.as_json,
         "Nothing to update. Provide at least one of --name, "
-        "--constraint, --description, or --mcp-server.",
+        "--constraint, --description, --denial-message, or --mcp-server.",
     )
 
   etag = args.etag or match.etag
@@ -1352,4 +1423,16 @@ def run_update(args: argparse.Namespace) -> int:
       "  constraint: "
       f" {updated.get('naturalLanguageConstraint', match.constraint)}"
   )
+  if "agentResponseCustomization.denialMessage" in update_mask:
+    if args.denial_message == "":
+      print("  denialMessage: (cleared)")
+    else:
+      print(
+          "  denialMessage:"
+          f" {_extract_denial_message(updated) or args.denial_message}"
+      )
+  else:
+    denial_msg = _extract_denial_message(updated) or match.denial_message
+    if denial_msg:
+      print(f"  denialMessage: {denial_msg}")
   return 0
