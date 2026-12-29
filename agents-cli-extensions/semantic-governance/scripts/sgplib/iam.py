@@ -23,7 +23,18 @@ from typing import Any
 from . import endpoints
 
 _AI_PLATFORM_AGENT = "AI Platform Service Agent"
+_AGENT_GATEWAY_AGENT = "Agent Gateway Service Agent"
 _COMPUTE_SA = "Compute Engine default service account"
+_FOR_DNS_PEERING = (
+    "Required so Agent Gateway can validate the target VPC network, network"
+    " attachment, subnetwork, and private Cloud DNS zones when configuring"
+    " DNS peering."
+)
+_FOR_GOOGLE_MANAGED_BINDING = (
+    "Required when the SGP Engine uses Google-managed binding"
+    " (gatewayConfigs) so Vertex AI can manage the PSC endpoint and"
+    " private DNS record."
+)
 _FOR_TRACES = (
     "Recommended so the SGP Engine can export a trace to Cloud Trace for each"
     " request it evaluates."
@@ -39,7 +50,8 @@ class Grant:
   role: str
   principal: str
   # Required grants are ones SGP itself needs; the others support tracing and
-  # deploying agents in this project, and `purpose` says which.
+  # deploying agents in this project. `purpose` explains recommended grants
+  # and conditional required grants (such as Google-managed binding roles).
   required: bool
   purpose: str = ""
 
@@ -48,13 +60,27 @@ def compute_service_account(project_number: str) -> str:
   return f"{project_number}-compute@developer.gserviceaccount.com"
 
 
-def grants(project_number: str) -> list[Grant]:
-  """Returns every grant setup makes, in the order setup lists them."""
+def grants(
+    project_number: str, *, google_managed_binding: bool = False
+) -> list[Grant]:
+  """Returns the IAM grants SGP uses, in the order setup and assess list them.
+
+  By default, returns the self-managed binding grants that `setup` applies,
+  including `roles/compute.networkViewer` and `roles/dns.reader` on the Agent
+  Gateway Service Agent for DNS peering validation. Pass
+  `google_managed_binding=True` to also include `roles/compute.networkAdmin`
+  and `roles/dns.admin` on the AI Platform Service Agent, which Vertex AI
+  requires only when the SGP Engine uses Google-managed binding
+  (`gatewayConfigs`).
+  """
   ai_platform_agent = (
       f"serviceAccount:{endpoints.aiplatform_service_agent(project_number)}"
   )
+  agentgateway_agent = (
+      f"serviceAccount:{endpoints.agentgateway_service_agent(project_number)}"
+  )
   compute = f"serviceAccount:{compute_service_account(project_number)}"
-  return [
+  result = [
       # Includes networkservices.agentGateways.get/.use and
       # networkservices.operations.get, which the Agent Runtime needs to bind a
       # reasoning engine to the gateway. A custom role is needed only when the
@@ -65,13 +91,39 @@ def grants(project_number: str) -> list[Grant]:
           _AI_PLATFORM_AGENT,
           True,
       ),
+  ]
+  if google_managed_binding:
+    result.extend([
+        Grant(
+            ai_platform_agent,
+            "roles/compute.networkAdmin",
+            _AI_PLATFORM_AGENT,
+            True,
+            _FOR_GOOGLE_MANAGED_BINDING,
+        ),
+        Grant(
+            ai_platform_agent,
+            "roles/dns.admin",
+            _AI_PLATFORM_AGENT,
+            True,
+            _FOR_GOOGLE_MANAGED_BINDING,
+        ),
+    ])
+  result.extend([
       Grant(
-          ai_platform_agent,
-          "roles/compute.networkAdmin",
-          _AI_PLATFORM_AGENT,
+          agentgateway_agent,
+          "roles/compute.networkViewer",
+          _AGENT_GATEWAY_AGENT,
           True,
+          _FOR_DNS_PEERING,
       ),
-      Grant(ai_platform_agent, "roles/dns.admin", _AI_PLATFORM_AGENT, True),
+      Grant(
+          agentgateway_agent,
+          "roles/dns.reader",
+          _AGENT_GATEWAY_AGENT,
+          True,
+          _FOR_DNS_PEERING,
+      ),
       Grant(
           ai_platform_agent,
           "roles/cloudtrace.agent",
@@ -89,7 +141,8 @@ def grants(project_number: str) -> list[Grant]:
               "roles/agentregistry.viewer",
           )
       ),
-  ]
+  ])
+  return result
 
 
 def bound_members(policy: dict[str, Any]) -> dict[str, set[str]]:

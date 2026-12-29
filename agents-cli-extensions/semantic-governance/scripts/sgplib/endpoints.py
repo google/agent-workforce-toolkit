@@ -88,3 +88,8 @@ def service_identity_apis() -> list[str]:
 def aiplatform_service_agent(project_number: str) -> str:
   """Returns the email of the project's AI Platform Service Agent."""
   return f"service-{project_number}@gcp-sa-aiplatform.iam.gserviceaccount.com"
+
+
+def agentgateway_service_agent(project_number: str) -> str:
+  """Returns the email of the project's Agent Gateway Service Agent."""
+  return f"service-{project_number}@gcp-sa-agentgateway.iam.gserviceaccount.com"

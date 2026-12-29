@@ -96,6 +96,63 @@ class PollLroTest(unittest.TestCase):
     )
     self.assertEqual(message, "operation failed: quota exceeded")
 
+  def test_operation_error_appends_bad_request_field_violations(self):
+    error = {
+        "code": 3,
+        "message": "Config validation failed",
+        "details": [{
+            "@type": "type.googleapis.com/google.rpc.BadRequest",
+            "fieldViolations": [
+                {
+                    "field": (
+                        "resource.network_config.dns_peering_config"
+                        ".target_network"
+                    ),
+                    "description": "grant it roles/compute.networkViewer",
+                },
+                {
+                    "description": "missing dns.reader",
+                },
+            ],
+        }],
+    }
+    client = fakes.SequenceClient(
+        [gcp.Response(200, {"done": True, "error": error}, "{}")]
+    )
+    ok, message = gcp.poll_lro(
+        client, "operations/x", "https://example.test", 30, 0
+    )
+    self.assertFalse(ok)
+    self.assertEqual(
+        message,
+        "operation failed: Config validation failed:"
+        " resource.network_config.dns_peering_config.target_network:"
+        " grant it roles/compute.networkViewer; missing dns.reader",
+    )
+
+  def test_operation_error_appends_error_info_reason_once(self):
+    error = {
+        "code": 7,
+        "message": "Permission denied",
+        "details": [{
+            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+            "reason": "IAM_PERMISSION_DENIED",
+        }],
+    }
+    self.assertEqual(
+        gcp._operation_error_message(error),
+        "Permission denied: IAM_PERMISSION_DENIED",
+    )
+    dup_error = {
+        "code": 7,
+        "message": "IAM_PERMISSION_DENIED on resource",
+        "details": [{"reason": "IAM_PERMISSION_DENIED"}],
+    }
+    self.assertEqual(
+        gcp._operation_error_message(dup_error),
+        "IAM_PERMISSION_DENIED on resource",
+    )
+
   def test_poll_http_failure_stops_immediately(self):
     client = fakes.SequenceClient([gcp.Response(403, None, "denied")])
     ok, message = gcp.poll_lro(

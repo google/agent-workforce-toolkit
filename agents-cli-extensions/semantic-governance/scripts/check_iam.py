@@ -12,7 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Checks that the service accounts SGP uses hold the roles setup grants."""
+"""Checks that the service accounts SGP uses hold the required IAM roles.
+
+Always checks the Agent Gateway Service Agent's DNS-peering validation roles
+(`roles/compute.networkViewer` and `roles/dns.reader`) and the AI Platform
+Service Agent's `roles/aiplatform.serviceAgent`. `roles/compute.networkAdmin`
+and `roles/dns.admin` on the AI Platform Service Agent are checked only when
+the SGP Engine uses Google-managed binding (`gatewayConfigs`). Under
+self-managed binding, the caller manages the PSC endpoint and private DNS
+records directly.
+"""
 
 from __future__ import annotations
 
@@ -38,7 +47,11 @@ def check_iam(
     proj: disc.RegionTopology,
     rep: report_mod.Report,
 ) -> None:
-  """Reports each grant: held, or missing (FAIL if SGP needs it, else WARN)."""
+  """Reports each grant: held, or missing (FAIL if SGP needs it, else WARN).
+
+  Includes `roles/compute.networkAdmin` and `roles/dns.admin` only when the
+  discovered SGP Engine uses Google-managed binding (`gatewayConfigs`).
+  """
   if "iam_policy" in proj.disabled:
     rep.add(
         _SECTION,
@@ -53,7 +66,10 @@ def check_iam(
   if "iam_policy" in proj.unreadable or proj.iam_policy is None:
     runner.skip_unreadable(rep, _SECTION, "the project IAM policy")
     return
-  wanted = iam.grants(proj.project_number or "")
+  wanted = iam.grants(
+      proj.project_number or "",
+      google_managed_binding=disc.uses_google_managed_binding(proj.engine),
+  )
   missing = set(iam.missing_grants(proj.iam_policy, wanted))
   for grant in wanted:
     if grant not in missing:

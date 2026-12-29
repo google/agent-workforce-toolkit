@@ -74,6 +74,12 @@ class EndpointsTest(unittest.TestCase):
         "service-12345@gcp-sa-aiplatform.iam.gserviceaccount.com",
     )
 
+  def test_agentgateway_service_agent(self):
+    self.assertEqual(
+        endpoints.agentgateway_service_agent("12345"),
+        "service-12345@gcp-sa-agentgateway.iam.gserviceaccount.com",
+    )
+
 
 if __name__ == "__main__":
   unittest.main()

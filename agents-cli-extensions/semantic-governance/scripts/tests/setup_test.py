@@ -101,8 +101,9 @@ class RecordingClient:
 
 
 def _full_iam_policy(project_num="12345"):
-  """Builds a complete IAM policy JSON containing all required SGP bindings."""
+  """Builds a complete IAM policy JSON containing all self-managed bindings."""
   ai_sa = f"serviceAccount:{endpoints.aiplatform_service_agent(project_num)}"
+  agw_sa = f"serviceAccount:{endpoints.agentgateway_service_agent(project_num)}"
   comp_sa = (
       f"serviceAccount:{project_num}-compute@developer.gserviceaccount.com"
   )
@@ -111,8 +112,8 @@ def _full_iam_policy(project_num="12345"):
       "version": 1,
       "bindings": [
           {"role": "roles/aiplatform.serviceAgent", "members": [ai_sa]},
-          {"role": "roles/compute.networkAdmin", "members": [ai_sa]},
-          {"role": "roles/dns.admin", "members": [ai_sa]},
+          {"role": "roles/compute.networkViewer", "members": [agw_sa]},
+          {"role": "roles/dns.reader", "members": [agw_sa]},
           {"role": "roles/cloudtrace.agent", "members": [ai_sa]},
           {"role": "roles/aiplatform.user", "members": [comp_sa]},
           {"role": "roles/storage.objectViewer", "members": [comp_sa]},
@@ -145,12 +146,14 @@ class SetupTest(unittest.TestCase):
     super().setUp()
     self._orig_iam_wait = setup._IAM_PROPAGATION_SECS
     self._orig_iam_sa_delay = setup._IAM_SA_RETRY_DELAY_SECS
+    self._orig_api_prop_delay = setup._API_PROPAGATION_RETRY_DELAY_SECS
     self._orig_poll_int = setup._ENGINE_POLL_INTERVAL_SECS
     self._orig_settle = setup._AUTHZ_SETTLE_SECS
     self._orig_del_poll = setup._AUTHZ_DELETE_POLL_SECS
     self._orig_compute_poll = setup._COMPUTE_POLL_SECS
     setup._IAM_PROPAGATION_SECS = 0
     setup._IAM_SA_RETRY_DELAY_SECS = 0
+    setup._API_PROPAGATION_RETRY_DELAY_SECS = 0
     setup._ENGINE_POLL_INTERVAL_SECS = 0
     setup._AUTHZ_SETTLE_SECS = 0
     setup._AUTHZ_DELETE_POLL_SECS = 0
@@ -159,6 +162,7 @@ class SetupTest(unittest.TestCase):
   def tearDown(self):
     setup._IAM_PROPAGATION_SECS = self._orig_iam_wait
     setup._IAM_SA_RETRY_DELAY_SECS = self._orig_iam_sa_delay
+    setup._API_PROPAGATION_RETRY_DELAY_SECS = self._orig_api_prop_delay
     setup._ENGINE_POLL_INTERVAL_SECS = self._orig_poll_int
     setup._AUTHZ_SETTLE_SECS = self._orig_settle
     setup._AUTHZ_DELETE_POLL_SECS = self._orig_del_poll
@@ -555,7 +559,7 @@ class SetupTest(unittest.TestCase):
                 "members": [ai_sa],
             },
             {
-                "role": "roles/dns.admin",
+                "role": "roles/cloudtrace.agent",
                 "members": [ai_sa],
                 "condition": condition,
             },
@@ -588,13 +592,16 @@ class SetupTest(unittest.TestCase):
     self.assertIn(ai_sa, members)
     self.assertIn("user:someone-else@example.com", members)
 
-    dns_unconditional = [
+    trace_unconditional = [
         b
         for b in new_bindings
-        if b["role"] == "roles/dns.admin" and not b.get("condition")
+        if b["role"] == "roles/cloudtrace.agent" and not b.get("condition")
     ]
-    self.assertEqual(len(dns_unconditional), 1)
-    self.assertIn(ai_sa, dns_unconditional[0]["members"])
+    self.assertEqual(len(trace_unconditional), 1)
+    self.assertIn(ai_sa, trace_unconditional[0]["members"])
+    granted_roles = {b["role"] for b in new_bindings}
+    self.assertNotIn("roles/compute.networkAdmin", granted_roles)
+    self.assertNotIn("roles/dns.admin", granted_roles)
 
   def test_check_then_grant_iam_adds_only_missing_roles(self):
     partial_policy = {
@@ -629,6 +636,11 @@ class SetupTest(unittest.TestCase):
     policy_payload = set_iam_posts[0][2]["policy"]
     self.assertEqual(policy_payload["etag"], "etag-initial")
     self.assertEqual(len(policy_payload["bindings"]), 9)
+    granted_roles = {b["role"] for b in policy_payload["bindings"]}
+    self.assertIn("roles/compute.networkViewer", granted_roles)
+    self.assertIn("roles/dns.reader", granted_roles)
+    self.assertNotIn("roles/compute.networkAdmin", granted_roles)
+    self.assertNotIn("roles/dns.admin", granted_roles)
 
   def test_engine_failed_state_deprovisions_then_reprovisions(self):
     psc_att = "projects/tp/regions/us-central1/serviceAttachments/sa-1"
@@ -891,6 +903,66 @@ class SetupTest(unittest.TestCase):
         "serviceAccount:12345-compute@developer.gserviceaccount.com",
         all_members,
     )
+    self.assertEqual(
+        {b["role"] for b in last_policy["bindings"]},
+        {
+            "roles/aiplatform.serviceAgent",
+            "roles/compute.networkViewer",
+            "roles/dns.reader",
+            "roles/cloudtrace.agent",
+        },
+    )
+
+  def test_setup_binds_agentgateway_sa_after_gateway_creation(self):
+    agw_sa = f"serviceAccount:{endpoints.agentgateway_service_agent('12345')}"
+    events = []
+
+    def _fake_configure_iam(ctx, project_number, wanted=None, label=""):
+      del ctx, project_number, label
+      members = {g.member for g in wanted or ()}
+      roles = [g.role for g in wanted or ()]
+      events.append(("iam", members, roles))
+      return True
+
+    def _fake_ensure_gw(ctx, cfg):
+      del ctx, cfg
+      events.append(("gateway", set(), []))
+      return "sgp-agent-gateway"
+
+    client = RecordingClient()
+    args = self._default_args(as_json=True, skip_assess=True)
+    with mock.patch.object(gcp, "GcpClient", return_value=client):
+      with (
+          mock.patch.object(setup, "check_prerequisites", return_value="12345"),
+          mock.patch.object(setup, "enable_apis_and_identities"),
+          mock.patch.object(
+              setup, "configure_iam", side_effect=_fake_configure_iam
+          ),
+          mock.patch.object(
+              setup,
+              "ensure_agent_gateway_and_allow_policy",
+              side_effect=_fake_ensure_gw,
+          ),
+          mock.patch.object(
+              setup, "ensure_sgp_engine", return_value=("att", False)
+          ),
+          mock.patch.object(
+              setup,
+              "ensure_networking_dns_psc",
+              return_value=("10.11.12.5", False),
+          ),
+          mock.patch.object(setup, "wire_gateway_and_authz"),
+          mock.patch("sys.stdout", io.StringIO()),
+      ):
+        rc = setup.run(args)
+
+    self.assertEqual(rc, 0)
+    self.assertEqual([e[0] for e in events], ["iam", "gateway", "iam"])
+    self.assertNotIn(agw_sa, events[0][1])
+    self.assertEqual(events[2][1], {agw_sa})
+    self.assertEqual(
+        events[2][2], ["roles/compute.networkViewer", "roles/dns.reader"]
+    )
 
   def test_ensure_subnets_raises_immediately_when_configured_cidr_conflicts(
       self,
@@ -1135,6 +1207,162 @@ class SetupTest(unittest.TestCase):
     self.assertEqual(payload["status"], "ERROR")
     self.assertIn("403", payload["error"])
 
+  def test_plan_skips_disabled_apis_and_lists_them_in_json_and_text(self):
+    enabled = [
+        api
+        for api in setup._required_apis()
+        if api
+        not in {
+            "networkservices.googleapis.com",
+            "dns.googleapis.com",
+        }
+    ]
+    service_list_resp = gcp.Response(
+        200,
+        {"services": [{"config": {"name": api}} for api in enabled]},
+        "",
+    )
+    disabled_403 = gcp.Response(
+        403,
+        None,
+        "API has not been used in project test-proj before or it is disabled."
+        " SERVICE_DISABLED",
+    )
+    client = RecordingClient({
+        "serviceusage.googleapis.com/v1/projects/test-proj/services": (
+            service_list_resp
+        ),
+        "/agentGateways": disabled_403,
+        "/authzExtensions": disabled_403,
+        "/managedZones": disabled_403,
+    })
+
+    rc, payload = self._run_plan(client, gateway_name=None)
+    self.assertEqual(rc, 0)
+    self.assertEqual(client.mutations, [])
+    self.assertEqual(
+        payload["plan"]["apis_to_enable"],
+        ["networkservices.googleapis.com", "dns.googleapis.com"],
+    )
+    resources = {r["resource"]: r for r in payload["plan"]["resources"]}
+    self.assertEqual(resources["Agent Gateway"]["action"], "CREATE")
+    self.assertEqual(resources["AuthZ Extension"]["action"], "CREATE")
+    self.assertEqual(resources["Private DNS Zone"]["action"], "CREATE")
+    # Disabled APIs must not have been queried at all.
+    self.assertFalse(any("/agentGateways" in u for u in client.urls))
+    self.assertFalse(any("/authzExtensions" in u for u in client.urls))
+    self.assertFalse(any("/managedZones" in u for u in client.urls))
+
+    buf = io.StringIO()
+    with mock.patch.object(gcp, "GcpClient", return_value=client):
+      with mock.patch("sys.stdout", buf):
+        rc_text = setup.run(
+            self._default_args(
+                gateway_name=None, as_json=False, plan=True, yes=False
+            )
+        )
+    self.assertEqual(rc_text, 0)
+    text_out = buf.getvalue()
+    self.assertIn("APIs to enable (2):", text_out)
+    self.assertIn("networkservices.googleapis.com", text_out)
+    self.assertIn("dns.googleapis.com", text_out)
+
+  def test_plan_handles_disabled_service_usage_api_cleanly(self):
+    disabled_403 = gcp.Response(
+        403,
+        None,
+        "Service Usage API has not been used in project test-proj before or it"
+        " is disabled. SERVICE_DISABLED",
+    )
+    client = RecordingClient({
+        "serviceusage.googleapis.com/v1/projects/test-proj/services": (
+            disabled_403
+        ),
+    })
+
+    rc, payload = self._run_plan(client, gateway_name=None)
+    self.assertEqual(rc, 0)
+    self.assertEqual(len(client.urls), 1)
+    self.assertIn(
+        "serviceusage.googleapis.com", payload["plan"]["apis_to_enable"]
+    )
+    self.assertIn(
+        "networkservices.googleapis.com", payload["plan"]["apis_to_enable"]
+    )
+    resources = {r["resource"]: r for r in payload["plan"]["resources"]}
+    self.assertEqual(resources["Agent Gateway"]["action"], "CREATE")
+    self.assertEqual(resources["SGP Engine"]["action"], "PROVISION")
+    self.assertEqual(resources["PSC Static IP"]["action"], "RESERVE")
+
+  def test_plan_handles_empty_and_paginated_service_usage_responses(self):
+    empty_client = RecordingClient({
+        "serviceusage.googleapis.com/v1/projects/test-proj/services": (
+            gcp.Response(200, {}, "{}")
+        ),
+    })
+    rc, payload = self._run_plan(empty_client, gateway_name=None)
+    self.assertEqual(rc, 0)
+    self.assertEqual(len(empty_client.urls), 1)
+    self.assertEqual(payload["plan"]["apis_to_enable"], setup._required_apis())
+
+    all_apis = setup._required_apis()
+    paged_client = RecordingClient({
+        "pageToken=p2": gcp.Response(
+            200,
+            {
+                "services": [
+                    {"config": {"name": api}}
+                    for api in all_apis[2:]
+                    if api != "networkservices.googleapis.com"
+                ]
+            },
+            "{}",
+        ),
+        "serviceusage.googleapis.com/v1/projects/test-proj/services": (
+            gcp.Response(
+                200,
+                {
+                    "services": [
+                        {"config": {"name": api}} for api in all_apis[:2]
+                    ],
+                    "nextPageToken": "p2",
+                },
+                "{}",
+            )
+        ),
+    })
+    rc2, payload2 = self._run_plan(paged_client, gateway_name=None)
+    self.assertEqual(rc2, 0)
+    self.assertEqual(
+        payload2["plan"]["apis_to_enable"], ["networkservices.googleapis.com"]
+    )
+    self.assertFalse(any("/agentGateways" in u for u in paged_client.urls))
+
+  def test_plan_handles_disabled_networkservices_when_service_usage_unreadable(
+      self,
+  ):
+    client = RecordingClient({
+        "serviceusage.googleapis.com/v1/projects/test-proj/services": (
+            gcp.Response(403, None, "permission denied on serviceusage")
+        ),
+        "/agentGateways": gcp.Response(
+            403,
+            None,
+            "Network Services API has not been used in project test-proj"
+            " before or it is disabled.",
+        ),
+    })
+
+    rc, payload = self._run_plan(client, gateway_name=None)
+    self.assertEqual(rc, 0)
+    self.assertEqual(
+        payload["plan"]["apis_to_enable"], ["networkservices.googleapis.com"]
+    )
+    resources = {r["resource"]: r for r in payload["plan"]["resources"]}
+    self.assertEqual(resources["Agent Gateway"]["action"], "CREATE")
+    self.assertEqual(resources["AuthZ Extension"]["action"], "CREATE")
+    self.assertFalse(any("/authzExtensions" in u for u in client.urls))
+
   def test_plan_fails_when_resource_get_returns_403(self):
     client = RecordingClient({
         "/agentGateways": gcp.Response(200, {"agentGateways": []}, ""),
@@ -1155,6 +1383,29 @@ class SetupTest(unittest.TestCase):
     with self.assertRaises(setup.SetupError):
       setup.ensure_agent_gateway_and_allow_policy(self._make_ctx(client), cfg)
     self.assertEqual(client.mutations, [])
+
+  def test_ensure_agent_gateway_retries_when_api_enablement_propagating(self):
+    client = RecordingClient({
+        "/agentGateways": [
+            gcp.Response(
+                403,
+                None,
+                "Network Services API has not been used in project test-proj"
+                " before or it is disabled. SERVICE_DISABLED",
+            ),
+            gcp.Response(200, {"agentGateways": []}, ""),
+        ],
+        "authzPolicies/allow-policy": gcp.Response(
+            200, {"name": "allow-policy"}, ""
+        ),
+    })
+    cfg = setup.SetupConfig()
+    gw_name = setup.ensure_agent_gateway_and_allow_policy(
+        self._make_ctx(client), cfg
+    )
+    self.assertEqual(gw_name, "sgp-agent-gateway")
+    gw_gets = [u for u in client.urls if "/agentGateways" in u]
+    self.assertEqual(len(gw_gets), 2)
 
   def test_setup_refuses_without_yes_in_non_tty(self):
     client = RecordingClient()
