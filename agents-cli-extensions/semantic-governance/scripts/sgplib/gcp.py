@@ -496,7 +496,36 @@ def wait_lro(
 
 
 def _operation_error_message(error: dict[str, Any]) -> str:
-  return error.get("message") or f"error code {error.get('code')}"
+  """Formats a google.rpc.Status dict, appending BadRequest/ErrorInfo detail."""
+  base = str(error.get("message") or f"error code {error.get('code')}")
+  details = error.get("details")
+  if not isinstance(details, list):
+    return base
+  extras: list[str] = []
+  for detail in details:
+    if not isinstance(detail, dict):
+      continue
+    violations = detail.get("fieldViolations")
+    if isinstance(violations, list):
+      for violation in violations:
+        if not isinstance(violation, dict):
+          continue
+        field = str(violation.get("field") or "").strip()
+        desc = str(violation.get("description") or "").strip()
+        if field and desc:
+          extras.append(f"{field}: {desc}")
+        elif desc:
+          extras.append(desc)
+        elif field:
+          extras.append(field)
+    reason = detail.get("reason")
+    if isinstance(reason, str):
+      reason = reason.strip()
+      if reason and reason not in base and reason not in extras:
+        extras.append(reason)
+  if not extras:
+    return base
+  return f"{base}: {'; '.join(extras)}"
 
 
 def basename(resource: str | None) -> str | None:

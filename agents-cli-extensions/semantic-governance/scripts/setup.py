@@ -53,13 +53,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import copy
 import dataclasses
 import ipaddress
 import sys
 import time
 from typing import Any
+import urllib.parse
 
 import assess
 from sgplib import assessment_remediation
@@ -105,6 +106,8 @@ def _required_apis() -> list[str]:
 _IAM_PROPAGATION_SECS = 15
 _IAM_SA_RETRY_ATTEMPTS = 6
 _IAM_SA_RETRY_DELAY_SECS = 5
+_API_PROPAGATION_RETRY_ATTEMPTS = 12
+_API_PROPAGATION_RETRY_DELAY_SECS = 5
 _ENGINE_POLL_INTERVAL_SECS = 10
 _ENGINE_POLL_TIMEOUT_SECS = 2700
 _AGW_RETRY_ATTEMPTS = 4
@@ -424,12 +427,38 @@ def _build_iam_policy_payload(
   return new_policy
 
 
-def configure_iam(ctx: ctx_mod.Context, project_number: str) -> bool:
+def _split_setup_grants(
+    project_number: str,
+) -> tuple[list[iam.Grant], list[iam.Grant]]:
+  """Splits self-managed setup grants into pre-gateway and Agent Gateway sets.
+
+  The Agent Gateway service agent (`gcp-sa-agentgateway`) is created on first
+  Agent Gateway creation, so its roles are bound right after Step 4 rather than
+  in Step 3.
+  """
+  agw_member = (
+      f"serviceAccount:{endpoints.agentgateway_service_agent(project_number)}"
+  )
+  all_grants = iam.grants(project_number)
+  pre_gateway = [g for g in all_grants if g.member != agw_member]
+  agw_only = [g for g in all_grants if g.member == agw_member]
+  return pre_gateway, agw_only
+
+
+def configure_iam(
+    ctx: ctx_mod.Context,
+    project_number: str,
+    wanted: Sequence[iam.Grant] | None = None,
+    label: str = "Required IAM bindings",
+) -> bool:
   """Applies required IAM roles using a REST check-then-grant pattern.
 
   Args:
     ctx: The execution context.
     project_number: Numeric GCP project ID.
+    wanted: Optional subset of grants to verify and apply; defaults to all
+      self-managed `iam.grants(project_number)`.
+    label: Human-readable label for progress log lines.
 
   Returns:
     True if any new IAM bindings were added, False if all were already present.
@@ -450,16 +479,23 @@ def configure_iam(ctx: ctx_mod.Context, project_number: str) -> bool:
   pol_data = pol_resp.data
   compute_email = iam.compute_service_account(project_number)
   compute_sa = f"serviceAccount:{compute_email}"
+  grants_to_apply = iam.grants(project_number) if wanted is None else wanted
   missing = [
       (grant.member, grant.role)
-      for grant in iam.missing_grants(pol_data, iam.grants(project_number))
+      for grant in iam.missing_grants(pol_data, grants_to_apply)
   ]
 
   if not missing:
-    _log_info(ctx, "✓ Required IAM bindings already present")
+    if label == "Required IAM bindings":
+      _log_info(ctx, "✓ Required IAM bindings already present")
+    else:
+      _log_info(ctx, f"✓ {label} bindings already present")
     return False
 
-  _log_info(ctx, f"Granting {len(missing)} missing IAM binding(s)...")
+  if label == "Required IAM bindings":
+    _log_info(ctx, f"Granting {len(missing)} missing IAM binding(s)...")
+  else:
+    _log_info(ctx, f"Granting {len(missing)} missing {label} binding(s)...")
   set_iam_url = (
       f"https://cloudresourcemanager.googleapis.com/v1/projects/{ctx.project}"
       ":setIamPolicy"
@@ -470,8 +506,9 @@ def configure_iam(ctx: ctx_mod.Context, project_number: str) -> bool:
   )
 
   # When compute.googleapis.com or aiplatform.googleapis.com is newly enabled,
-  # service account creation in IAM is asynchronous and may lag behind the LRO.
-  # Retry setIamPolicy if IAM reports a service account does not exist.
+  # or when the first Agent Gateway was just created, service account creation
+  # in IAM is asynchronous and may lag behind the LRO. Retry setIamPolicy if
+  # IAM reports a service account does not exist.
   attempt = 1
   while (
       not set_resp.ok
@@ -554,6 +591,7 @@ class GatewayChoice:
   name: str
   exists: bool
   warning: str | None = None
+  service_disabled: bool = False
 
 
 def _engine_bound_gateway(
@@ -722,12 +760,25 @@ def _binding_warning(
   )
 
 
-def _choose_gateway(ctx: ctx_mod.Context, cfg: SetupConfig) -> GatewayChoice:
+def _choose_gateway(
+    ctx: ctx_mod.Context,
+    cfg: SetupConfig,
+    *,
+    check_engines: bool = True,
+    allow_disabled: bool = False,
+    retry_disabled: bool = False,
+) -> GatewayChoice:
   """Picks the egress gateway: --gateway-name if given, else a discovered one.
 
   Args:
     ctx: The execution context.
     cfg: Setup configuration.
+    check_engines: Whether to list reasoning engines to check bindings.
+    allow_disabled: When True, a SERVICE_DISABLED response from
+      `networkservices.googleapis.com` returns a CREATE choice instead of
+      raising `SetupError`.
+    retry_disabled: When True, retries SERVICE_DISABLED responses to absorb
+      propagation delay right after Step 2 enables the API.
 
   Returns:
     The chosen gateway.
@@ -738,10 +789,32 @@ def _choose_gateway(ctx: ctx_mod.Context, cfg: SetupConfig) -> GatewayChoice:
       or ambiguous.
   """
   listing = disc.list_agent_gateways(ctx)
+  attempt = 1
+  while (
+      retry_disabled
+      and listing.items is None
+      and listing.service_disabled
+      and attempt < _API_PROPAGATION_RETRY_ATTEMPTS
+  ):
+    attempt += 1
+    _log_info(
+        ctx,
+        "Network Services API enablement still propagating; retrying"
+        f" ({attempt}/{_API_PROPAGATION_RETRY_ATTEMPTS})...",
+    )
+    if _API_PROPAGATION_RETRY_DELAY_SECS > 0:
+      time.sleep(_API_PROPAGATION_RETRY_DELAY_SECS)
+    listing = disc.list_agent_gateways(ctx)
   if listing.items is None:
+    if allow_disabled and listing.service_disabled:
+      return GatewayChoice(
+          ctx.gateway_name or cfg.gateway_name, False, service_disabled=True
+      )
     raise SetupError(listing.note)
   gateways = listing.items
-  bound_ref, engines_note = _engine_bound_gateway(ctx)
+  bound_ref, engines_note = (
+      _engine_bound_gateway(ctx) if check_engines else (None, None)
+  )
   if ctx.gateway_name:
     name = ctx.gateway_name
     exists = _named_gateway_exists(gateways, name)
@@ -765,7 +838,7 @@ def ensure_agent_gateway_and_allow_policy(
     The active Agent Gateway short name.
   """
   gateways_url = f"{_NETSERVICES_V1}/{_location_path(ctx)}/agentGateways"
-  choice = _choose_gateway(ctx, cfg)
+  choice = _choose_gateway(ctx, cfg, retry_disabled=True)
   if choice.warning:
     _log_info(ctx, f"⚠️  {choice.warning}")
 
@@ -1739,6 +1812,40 @@ def verify_with_assess(
   return not infra_failures and not unverified, rep
 
 
+def _list_enabled_apis_for_plan(
+    ctx: ctx_mod.Context,
+) -> tuple[set[str] | None, bool]:
+  """Reads enabled APIs for `setup --plan` without mutating or bootstrapping.
+
+  Returns:
+    `(enabled_apis, service_usage_disabled)`:
+    - `(set[str], False)` when Service Usage returned the full enabled list.
+    - `(None, True)` when `serviceusage.googleapis.com` itself is disabled.
+    - `(None, False)` when Service Usage could not be read.
+  """
+  base_url = (
+      f"{_SERVICEUSAGE_V1}/projects/{ctx.project}/services"
+      "?filter=state:ENABLED&pageSize=200"
+  )
+  enabled: set[str] = set()
+  url = base_url
+  for page in range(1, 51):
+    resp = ctx.client.get(url, user_project=True)
+    if not resp.ok or not isinstance(resp.data, dict):
+      return None, (page == 1 and gcp.is_service_disabled(resp))
+    for svc_obj in resp.data.get("services", []) or []:
+      cfg_name = util.dig(svc_obj, "config", "name")
+      if cfg_name:
+        enabled.add(cfg_name)
+      elif svc_obj.get("name"):
+        enabled.add(str(svc_obj["name"]).rsplit("/", 1)[-1])
+    token = resp.data.get("nextPageToken")
+    if not token:
+      return enabled, False
+    url = f"{base_url}&pageToken={urllib.parse.quote(token, safe='')}"
+  return None, False
+
+
 def compute_setup_plan(
     ctx: ctx_mod.Context, cfg: SetupConfig
 ) -> dict[str, Any]:
@@ -1746,108 +1853,200 @@ def compute_setup_plan(
   loc = _location_path(ctx)
   proj_compute = f"{compute.COMPUTE_V1}/projects/{ctx.project}"
 
+  enabled_apis, su_disabled = _list_enabled_apis_for_plan(ctx)
+  disabled_apis: set[str] = set()
+  if su_disabled:
+    apis_to_enable = ["serviceusage.googleapis.com", *_required_apis()]
+    disabled_apis.update(_required_apis())
+  elif enabled_apis is not None:
+    apis_to_enable = [
+        api for api in _required_apis() if api not in enabled_apis
+    ]
+    disabled_apis.update(apis_to_enable)
+  else:
+    apis_to_enable = []
+
+  def _mark_disabled(api: str) -> None:
+    disabled_apis.add(api)
+    if api not in apis_to_enable:
+      apis_to_enable.append(api)
+
+  def _can_call(api: str) -> bool:
+    return api not in disabled_apis
+
   # 1. Agent Gateway
-  gateway = _choose_gateway(ctx, cfg)
+  if _can_call("networkservices.googleapis.com"):
+    gateway = _choose_gateway(
+        ctx,
+        cfg,
+        check_engines=_can_call("aiplatform.googleapis.com"),
+        allow_disabled=True,
+    )
+    if gateway.service_disabled:
+      _mark_disabled("networkservices.googleapis.com")
+  else:
+    gateway = GatewayChoice(
+        ctx.gateway_name or cfg.gateway_name, False, service_disabled=True
+    )
 
   # 2. Base Allow Policy
-  allow_url = f"{_NETSECURITY_V1}/{loc}/authzPolicies/{defaults.ALLOW_POLICY}"
-  allow_resp = ctx.client.get(allow_url, user_project=True)
-  allow_label = f"base allow policy '{defaults.ALLOW_POLICY}'"
-  allow_action = "REUSE" if _exists(ctx, allow_resp, allow_label) else "CREATE"
+  if _can_call("networksecurity.googleapis.com"):
+    allow_url = f"{_NETSECURITY_V1}/{loc}/authzPolicies/{defaults.ALLOW_POLICY}"
+    allow_resp = ctx.client.get(allow_url, user_project=True)
+    if gcp.is_service_disabled(allow_resp):
+      _mark_disabled("networksecurity.googleapis.com")
+      allow_action = "CREATE"
+    else:
+      allow_label = f"base allow policy '{defaults.ALLOW_POLICY}'"
+      allow_action = (
+          "REUSE" if _exists(ctx, allow_resp, allow_label) else "CREATE"
+      )
+  else:
+    allow_action = "CREATE"
 
   # 3. SGP Engine
-  base = disc.sgp_aiplatform_base_url(ctx)
-  eng_url = f"{base}/v1/{loc}/semanticGovernancePolicyEngine"
-  eng_resp = ctx.client.get(eng_url, user_project=True)
-  eng_exists = _exists(ctx, eng_resp, "the SGP Engine")
-  eng_state = (
-      (eng_resp.data or {}).get("state")
-      if (eng_exists and eng_resp.data)
-      else "ABSENT"
-  )
+  if _can_call("aiplatform.googleapis.com"):
+    base = disc.sgp_aiplatform_base_url(ctx)
+    eng_url = f"{base}/v1/{loc}/semanticGovernancePolicyEngine"
+    eng_resp = ctx.client.get(eng_url, user_project=True)
+    if gcp.is_service_disabled(eng_resp):
+      _mark_disabled("aiplatform.googleapis.com")
+      eng_state = "ABSENT"
+    else:
+      eng_exists = _exists(ctx, eng_resp, "the SGP Engine")
+      eng_state = (
+          (eng_resp.data or {}).get("state")
+          if (eng_exists and eng_resp.data)
+          else "ABSENT"
+      )
+  else:
+    eng_state = "ABSENT"
   eng_action = "REUSE" if eng_state == "ACTIVE" else "PROVISION"
 
-  # 4. VPC Network & Subnets
-  net_url = f"{proj_compute}/global/networks/{cfg.network}"
-  net_resp = ctx.client.get(net_url, user_project=True)
-  net_action = (
-      "REUSE"
-      if _exists(ctx, net_resp, f"VPC network '{cfg.network}'")
-      else "CREATE"
-  )
+  # 4 & 5. VPC Network, Subnets, Network Attachment, Static IP & PSC Endpoint
+  net_action = "CREATE"
+  sub_action = "CREATE"
+  prx_action = "CREATE"
+  sub_cidr = cfg.subnet_cidr or _SUBNET_CIDR
+  prx_cidr = cfg.proxy_subnet_cidr or _PROXY_SUBNET_CIDR
+  nwa_action = "CREATE"
+  psc_ip_val = ""
+  ip_action = "RESERVE"
+  fr_action = "CREATE"
 
-  sub_url = f"{proj_compute}/regions/{ctx.region}/subnetworks/{cfg.subnet}"
-  prx_url = (
-      f"{proj_compute}/regions/{ctx.region}/subnetworks/{cfg.proxy_subnet}"
-  )
-  sub_resp = ctx.client.get(sub_url, user_project=True)
-  prx_resp = ctx.client.get(prx_url, user_project=True)
-  sub_action = (
-      "REUSE" if _exists(ctx, sub_resp, f"subnet '{cfg.subnet}'") else "CREATE"
-  )
-  prx_action = (
-      "REUSE"
-      if _exists(ctx, prx_resp, f"proxy subnet '{cfg.proxy_subnet}'")
-      else "CREATE"
-  )
+  if _can_call("compute.googleapis.com"):
+    net_url = f"{proj_compute}/global/networks/{cfg.network}"
+    net_resp = ctx.client.get(net_url, user_project=True)
+    if gcp.is_service_disabled(net_resp):
+      _mark_disabled("compute.googleapis.com")
+    else:
+      net_action = (
+          "REUSE"
+          if _exists(ctx, net_resp, f"VPC network '{cfg.network}'")
+          else "CREATE"
+      )
 
-  try:
-    sub_cidr, prx_cidr = _resolve_regional_subnet_cidrs(ctx, proj_compute, cfg)
-  except SetupError:
-    sub_cidr = cfg.subnet_cidr or _SUBNET_CIDR
-    prx_cidr = cfg.proxy_subnet_cidr or _PROXY_SUBNET_CIDR
+      sub_url = f"{proj_compute}/regions/{ctx.region}/subnetworks/{cfg.subnet}"
+      prx_url = (
+          f"{proj_compute}/regions/{ctx.region}/subnetworks/{cfg.proxy_subnet}"
+      )
+      sub_resp = ctx.client.get(sub_url, user_project=True)
+      prx_resp = ctx.client.get(prx_url, user_project=True)
+      sub_action = (
+          "REUSE"
+          if _exists(ctx, sub_resp, f"subnet '{cfg.subnet}'")
+          else "CREATE"
+      )
+      prx_action = (
+          "REUSE"
+          if _exists(ctx, prx_resp, f"proxy subnet '{cfg.proxy_subnet}'")
+          else "CREATE"
+      )
 
-  # 5. Network Attachment, Static IP & PSC Endpoint
-  nwa_url = (
-      f"{proj_compute}/regions/{ctx.region}"
-      f"/networkAttachments/{cfg.nw_attachment}"
-  )
-  nwa_resp = ctx.client.get(nwa_url, user_project=True)
-  nwa_action = (
-      "REUSE"
-      if _exists(ctx, nwa_resp, f"network attachment '{cfg.nw_attachment}'")
-      else "CREATE"
-  )
+      try:
+        sub_cidr, prx_cidr = _resolve_regional_subnet_cidrs(
+            ctx, proj_compute, cfg
+        )
+      except SetupError:
+        sub_cidr = cfg.subnet_cidr or _SUBNET_CIDR
+        prx_cidr = cfg.proxy_subnet_cidr or _PROXY_SUBNET_CIDR
 
-  ip_url = f"{proj_compute}/regions/{ctx.region}/addresses/{cfg.psc_ip_name}"
-  ip_resp = ctx.client.get(ip_url, user_project=True)
-  ip_exists = _exists(ctx, ip_resp, f"static IP '{cfg.psc_ip_name}'")
-  psc_ip_val = (ip_resp.data or {}).get("address", "") if ip_exists else ""
-  ip_action = "REUSE" if ip_exists else "RESERVE"
+      nwa_url = (
+          f"{proj_compute}/regions/{ctx.region}"
+          f"/networkAttachments/{cfg.nw_attachment}"
+      )
+      nwa_resp = ctx.client.get(nwa_url, user_project=True)
+      nwa_action = (
+          "REUSE"
+          if _exists(ctx, nwa_resp, f"network attachment '{cfg.nw_attachment}'")
+          else "CREATE"
+      )
 
-  fr_url = (
-      f"{proj_compute}/regions/{ctx.region}/forwardingRules/{cfg.psc_endpoint}"
-  )
-  fr_resp = ctx.client.get(fr_url, user_project=True)
-  fr_action = (
-      "REUSE"
-      if _exists(ctx, fr_resp, f"PSC forwarding rule '{cfg.psc_endpoint}'")
-      else "CREATE"
-  )
+      ip_url = (
+          f"{proj_compute}/regions/{ctx.region}/addresses/{cfg.psc_ip_name}"
+      )
+      ip_resp = ctx.client.get(ip_url, user_project=True)
+      ip_exists = _exists(ctx, ip_resp, f"static IP '{cfg.psc_ip_name}'")
+      psc_ip_val = (ip_resp.data or {}).get("address", "") if ip_exists else ""
+      ip_action = "REUSE" if ip_exists else "RESERVE"
+
+      fr_url = (
+          f"{proj_compute}/regions/{ctx.region}/forwardingRules/"
+          f"{cfg.psc_endpoint}"
+      )
+      fr_resp = ctx.client.get(fr_url, user_project=True)
+      fr_action = (
+          "REUSE"
+          if _exists(ctx, fr_resp, f"PSC forwarding rule '{cfg.psc_endpoint}'")
+          else "CREATE"
+      )
 
   # 6. Private DNS Zone & Hostname
   zone_name, dns_domain, dns_host = _regional_dns_config(ctx, cfg)
-  zone_url = f"{_DNS_V1}/projects/{ctx.project}/managedZones/{zone_name}"
-  zone_resp = ctx.client.get(zone_url, user_project=True)
-  zone_exists = (
-      _exists(ctx, zone_resp, f"DNS zone '{zone_name}'")
-      and (zone_resp.data or {}).get("name") == zone_name
-  )
-  zone_action = "REUSE" if zone_exists else "CREATE"
+  if _can_call("dns.googleapis.com"):
+    zone_url = f"{_DNS_V1}/projects/{ctx.project}/managedZones/{zone_name}"
+    zone_resp = ctx.client.get(zone_url, user_project=True)
+    if gcp.is_service_disabled(zone_resp):
+      _mark_disabled("dns.googleapis.com")
+      zone_action = "CREATE"
+    else:
+      zone_exists = (
+          _exists(ctx, zone_resp, f"DNS zone '{zone_name}'")
+          and (zone_resp.data or {}).get("name") == zone_name
+      )
+      zone_action = "REUSE" if zone_exists else "CREATE"
+  else:
+    zone_action = "CREATE"
 
   # 7. AuthZ Extension & Policy
-  ext_url = f"{_NETSERVICES_V1}/{loc}/authzExtensions/{cfg.authz_ext}"
-  ext_resp = ctx.client.get(ext_url, user_project=True)
-  ext_exists = _exists(ctx, ext_resp, f"AuthZ extension '{cfg.authz_ext}'")
+  if _can_call("networkservices.googleapis.com"):
+    ext_url = f"{_NETSERVICES_V1}/{loc}/authzExtensions/{cfg.authz_ext}"
+    ext_resp = ctx.client.get(ext_url, user_project=True)
+    if gcp.is_service_disabled(ext_resp):
+      _mark_disabled("networkservices.googleapis.com")
+      ext_exists = False
+    else:
+      ext_exists = _exists(ctx, ext_resp, f"AuthZ extension '{cfg.authz_ext}'")
+  else:
+    ext_exists = False
   ext_action = (
       "RECREATE"
       if (cfg.recreate_authz and ext_exists)
       else ("REUSE" if ext_exists else "CREATE")
   )
 
-  pol_url = f"{_NETSECURITY_V1}/{loc}/authzPolicies/{cfg.authz_policy}"
-  pol_resp = ctx.client.get(pol_url, user_project=True)
-  pol_exists = _exists(ctx, pol_resp, f"SGP AuthZ policy '{cfg.authz_policy}'")
+  if _can_call("networksecurity.googleapis.com"):
+    pol_url = f"{_NETSECURITY_V1}/{loc}/authzPolicies/{cfg.authz_policy}"
+    pol_resp = ctx.client.get(pol_url, user_project=True)
+    if gcp.is_service_disabled(pol_resp):
+      _mark_disabled("networksecurity.googleapis.com")
+      pol_exists = False
+    else:
+      pol_exists = _exists(
+          ctx, pol_resp, f"SGP AuthZ policy '{cfg.authz_policy}'"
+      )
+  else:
+    pol_exists = False
   pol_action = (
       "RECREATE"
       if (cfg.recreate_authz and pol_exists)
@@ -1929,6 +2128,7 @@ def compute_setup_plan(
   return {
       "project": ctx.project,
       "region": ctx.region,
+      "apis_to_enable": apis_to_enable,
       "resources": resources,
       "warnings": [gateway.warning] if gateway.warning else [],
   }
@@ -1936,7 +2136,16 @@ def compute_setup_plan(
 
 def render_setup_plan(plan: dict[str, Any]) -> None:
   """Prints a formatted human-readable SGP setup execution plan."""
-  plan_mod.print_plan("SGP Setup Execution Plan", plan)
+  apis_to_enable = plan.get("apis_to_enable") or []
+  details = (
+      [
+          f"  APIs to enable ({len(apis_to_enable)}):",
+          *(f"    - {api}" for api in apis_to_enable),
+      ]
+      if apis_to_enable
+      else []
+  )
+  plan_mod.print_plan("SGP Setup Execution Plan", plan, details=details)
   for warning in plan.get("warnings", []):
     print(f"\n  ⚠️  {warning}")
 
@@ -2130,10 +2339,17 @@ def run(args: argparse.Namespace) -> int:
     enable_apis_and_identities(ctx)
 
     _log_step(ctx, 3, "Configuring GCP IAM bindings (check-then-grant)")
-    configure_iam(ctx, project_number)
+    pre_gateway_grants, agw_grants = _split_setup_grants(project_number)
+    configure_iam(ctx, project_number, wanted=pre_gateway_grants)
 
     _log_step(ctx, 4, "Ensuring Agent Gateway and base allow policy")
     active_gw = ensure_agent_gateway_and_allow_policy(ctx, cfg)
+    configure_iam(
+        ctx,
+        project_number,
+        wanted=agw_grants,
+        label="Agent Gateway Service Agent IAM",
+    )
 
     _log_step(ctx, 5, "Ensuring SGP Engine is ACTIVE")
     psc_attachment, engine_reprovisioned = ensure_sgp_engine(ctx)

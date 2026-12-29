@@ -199,6 +199,17 @@ by running `assess`. It does not deploy agents or create policies.
 -   Provisioning the SGP Engine takes from a few minutes to 15 minutes or
     more; `setup` waits up to 45 minutes for it.
 -   The resources it creates can incur charges.
+-   `setup` uses self-managed binding (it creates the PSC endpoint and private
+    DNS zone directly with your credentials), so it grants the AI Platform
+    Service Agent `roles/aiplatform.serviceAgent` (required) and
+    `roles/cloudtrace.agent` (recommended for traces), the Agent Gateway
+    Service Agent `roles/compute.networkViewer` and `roles/dns.reader`
+    (required for DNS peering validation), and recommended agent-deployment
+    roles on the default Compute Engine service account. It does not grant
+    `roles/compute.networkAdmin` or `roles/dns.admin` to the AI Platform
+    Service Agent, because those roles are required only for Google-managed
+    binding; `assess` checks them only when the SGP Engine is configured with
+    Google-managed binding (`gatewayConfigs`).
 -   Flags such as `--network`, `--subnet-cidr`, and `--dns-zone` override
     the default names and ranges; see `agents-cli sgp setup -h`.
 

@@ -137,6 +137,14 @@ def find_egress_gateway(
   return next((gw for gw in gateways if is_egress_gateway(gw)), None)
 
 
+def uses_google_managed_binding(engine: dict[str, Any] | None) -> bool:
+  """Returns whether an SGP Engine uses Google-managed gateway binding."""
+  if not isinstance(engine, dict) or engine.get("state") == "INACTIVE":
+    return False
+  configs = engine.get("gatewayConfigs")
+  return isinstance(configs, dict) and bool(configs)
+
+
 @dataclasses.dataclass
 class RegionTopology:
   """A snapshot of the gateway-independent SGP resources in one project+region.

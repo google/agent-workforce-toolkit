@@ -17,6 +17,7 @@
 # pylint: disable=protected-access
 
 import types
+from typing import Any, cast
 import unittest
 from unittest import mock
 
@@ -497,6 +498,66 @@ class IdentityTest(unittest.TestCase):
         [{"name": "a/b/c1", "displayName": "one"}, {"name": "a/b/c2"}, {}]
     )
     self.assertEqual(names, {"c1": "one", "c2": "c2"})
+
+
+class UsesGoogleManagedBindingTest(unittest.TestCase):
+
+  def test_absent_empty_or_non_dict_returns_false(self):
+    self.assertFalse(discovery.uses_google_managed_binding(None))
+    self.assertFalse(discovery.uses_google_managed_binding({}))
+    self.assertFalse(discovery.uses_google_managed_binding({"state": "ACTIVE"}))
+    self.assertFalse(
+        discovery.uses_google_managed_binding(
+            {"state": "ACTIVE", "gatewayConfigs": {}}
+        )
+    )
+    self.assertFalse(
+        discovery.uses_google_managed_binding(
+            {"state": "ACTIVE", "gatewayConfigs": None}
+        )
+    )
+    self.assertFalse(
+        discovery.uses_google_managed_binding(
+            {"state": "ACTIVE", "gatewayConfigs": []}
+        )
+    )
+    self.assertFalse(
+        discovery.uses_google_managed_binding(cast(Any, "unexpected"))
+    )
+    self.assertFalse(discovery.uses_google_managed_binding(cast(Any, [])))
+
+  def test_inactive_engine_with_stale_gateway_configs_returns_false(self):
+    self.assertFalse(
+        discovery.uses_google_managed_binding({
+            "state": "INACTIVE",
+            "gatewayConfigs": {"gw1": {"network": "projects/p/networks/n"}},
+        })
+    )
+
+  def test_non_empty_gateway_configs_returns_true_for_live_states(self):
+    self.assertTrue(
+        discovery.uses_google_managed_binding({
+            "state": "ACTIVE",
+            "gatewayConfigs": {"gw1": {"network": "projects/p/networks/n"}},
+        })
+    )
+    self.assertTrue(
+        discovery.uses_google_managed_binding(
+            {"state": "PROVISIONING", "gatewayConfigs": {"gw1": {}}}
+        )
+    )
+    self.assertTrue(
+        discovery.uses_google_managed_binding({
+            "state": "DEPROVISIONING",
+            "gatewayConfigs": {"gw1": {"network": "projects/p/networks/n"}},
+        })
+    )
+    self.assertTrue(
+        discovery.uses_google_managed_binding({
+            "state": "FAILED",
+            "gatewayConfigs": {"gw1": {"network": "projects/p/networks/n"}},
+        })
+    )
 
 
 if __name__ == "__main__":
