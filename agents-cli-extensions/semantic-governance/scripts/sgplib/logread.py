@@ -30,6 +30,31 @@ MAX_PAGE_SIZE = 1000
 # number of pages is bounded rather than the number of entries alone.
 MAX_PAGES = 100
 
+# Policy-sync status and `policyData` rollout entries moved to the dedicated
+# `semantic-governance-policy-status` log; older entries remain in the legacy
+# `semantic-governance-policy` log until they expire.
+SGP_STATUS_LOG_ID = "semantic-governance-policy-status"
+SGP_LEGACY_LOG_ID = "semantic-governance-policy"
+
+
+def sgp_status_log_filter(project: str) -> str:
+  """Returns the Cloud Logging logName filter for SGP engine status logs.
+
+  Queries both the dedicated `semantic-governance-policy-status` log and the
+  legacy `semantic-governance-policy` log without restricting `resource.type`,
+  so both post-migration and older entries remain readable.
+
+  Args:
+    project: Consumer project id.
+
+  Returns:
+    A parenthesized `logName` OR clause ready to combine with `AND`.
+  """
+  return (
+      f'(logName="projects/{project}/logs/{SGP_STATUS_LOG_ID}"'
+      f' OR logName="projects/{project}/logs/{SGP_LEGACY_LOG_ID}")'
+  )
+
 
 class LogReadError(Exception):
   """A page could not be read; the message is ready to show."""

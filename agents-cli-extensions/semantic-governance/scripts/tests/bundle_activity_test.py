@@ -22,6 +22,7 @@ from unittest import mock
 import bundle_activity
 import policy_changes_test as pct
 from sgplib import gcp
+from sgplib import logread
 
 
 def _policy_set(ts, etag, count=1):
@@ -158,11 +159,69 @@ class RolloutsTest(unittest.TestCase):
         return _ok([])
       return _ok([status])
 
-    report = bundle_activity.rollouts(_ctx(_LogClient(answer)), self.NOW)
+    client = _LogClient(answer)
+    report = bundle_activity.rollouts(_ctx(client), self.NOW)
     self.assertEqual(report["latest_status"]["totalPods"], 2)
     self.assertEqual([s["etag"] for s in report["policy_sets"]], ["a", "c"])
     self.assertEqual(report["policy_set_changes"], 1)
     self.assertEqual(report["days_without_rollout_status"], ["2026-10-07"])
+    expected_log = logread.sgp_status_log_filter("p")
+    # 1 latest + 2 policyData (in-window and pre-window) + 8 daily probes.
+    self.assertEqual(len(client.bodies), 11)
+    for body in client.bodies:
+      f = body["filter"]
+      self.assertTrue(f.startswith(f"{expected_log} AND "), f)
+      self.assertIn(
+          'logName="projects/p/logs/semantic-governance-policy-status"', f
+      )
+      self.assertIn('logName="projects/p/logs/semantic-governance-policy"', f)
+      self.assertNotIn("resource.type", f)
+    self.assertEqual(
+        client.bodies[0]["filter"],
+        f"{expected_log} AND NOT jsonPayload.verdict:*",
+    )
+    self.assertIn(" AND jsonPayload.policyData:*", client.bodies[1]["filter"])
+    self.assertIn(" AND jsonPayload.policyData:*", client.bodies[2]["filter"])
+    for daily in client.bodies[3:]:
+      self.assertIn(" AND NOT jsonPayload.verdict:*", daily["filter"])
+
+  def test_reads_entries_from_both_status_and_legacy_logs(self):
+    status = {
+        "logName": "projects/p/logs/semantic-governance-policy-status",
+        "timestamp": "2026-10-10T22:59:30Z",
+        "jsonPayload": {
+            "targetEtag": "c",
+            "podDistributionsPercentages": {"c": 100},
+            "totalPods": 3,
+        },
+    }
+    newer_set = {
+        "logName": "projects/p/logs/semantic-governance-policy-status",
+        **_policy_set("2026-10-10T22:00:00Z", "c", 2),
+    }
+    legacy_set = {
+        "logName": "projects/p/logs/semantic-governance-policy",
+        **_policy_set("2026-09-13T00:00:00Z", "a", 1),
+    }
+
+    def answer(body):
+      f = body["filter"]
+      if 'logName="projects/p/logs/semantic-governance-policy-status"' not in f:
+        return _ok([])
+      if 'logName="projects/p/logs/semantic-governance-policy"' not in f:
+        return _ok([])
+      if "policyData" in f and "timestamp>=" in f:
+        return _ok([newer_set])
+      if "policyData" in f:
+        return _ok([legacy_set])
+      return _ok([status])
+
+    report = bundle_activity.rollouts(_ctx(_LogClient(answer)), self.NOW)
+    self.assertEqual(report["latest_status"]["targetEtag"], "c")
+    self.assertEqual(report["latest_status"]["totalPods"], 3)
+    self.assertEqual([s["etag"] for s in report["policy_sets"]], ["a", "c"])
+    self.assertEqual(report["policy_set_changes"], 1)
+    self.assertEqual(report["days_without_rollout_status"], [])
 
   def test_read_error_becomes_the_section(self):
     client = _LogClient(lambda body: gcp.Response(403, None, "denied"))

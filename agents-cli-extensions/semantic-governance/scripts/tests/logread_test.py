@@ -128,5 +128,17 @@ class ReadLimitReportTest(unittest.TestCase):
     self.assertIsNone(logread.read_limit_note(report, "verdicts"))
 
 
+class SgpStatusLogFilterTest(unittest.TestCase):
+
+  def test_queries_status_and_legacy_logs_parenthesized(self):
+    f = logread.sgp_status_log_filter("my-proj")
+    self.assertEqual(
+        f,
+        '(logName="projects/my-proj/logs/semantic-governance-policy-status"'
+        ' OR logName="projects/my-proj/logs/semantic-governance-policy")',
+    )
+    self.assertNotIn("resource.type", f)
+
+
 if __name__ == "__main__":
   unittest.main()
