@@ -112,9 +112,9 @@ class CheckDashboardTest(unittest.TestCase):
     )
 
   def test_older_version_is_info_with_delete_then_create(self):
-    result = _only_result(discovery.RegionTopology(dashboard=_managed("0")))
+    result = _only_result(discovery.RegionTopology(dashboard=_managed("1")))
     self.assertEqual(result["status"], "INFO")
-    self.assertIn("older version", result["title"])
+    self.assertIn("older version (1; current 2)", result["title"])
     detail = result["detail"]
     self.assertLess(
         detail.index("delete-dashboard"), detail.index("create-dashboard")

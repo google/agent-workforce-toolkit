@@ -23,6 +23,9 @@ response it intercepts -- those are *inspected* requests. The engine only calls
 the judge when a response contains tool calls; a purely generative reply is
 passed through unevaluated. So `evaluated / inspected` is the tool-call rate,
 and token consumption scales with tool-calling turns rather than with traffic.
+Per-policy dry-run evaluations (`policy_dry_run=true`) are reported separately
+from enforcing evaluations so observe-only policies do not skew tool-call or
+deny rates.
 
 `create-dashboard` creates a Cloud Monitoring dashboard of these metrics for
 one region, with the fixed id sgp-quickstart-REGION. If that dashboard already
@@ -132,6 +135,44 @@ def sum_counts(series: list[dict[str, Any]], label: str) -> dict[str, int]:
     )
     out[key] = out.get(key, 0) + total
   return out
+
+
+def _is_dry_run(labels: dict[str, Any]) -> bool:
+  """Returns whether a series represents a per-policy dry-run evaluation."""
+  raw = labels.get("policy_dry_run")
+  if isinstance(raw, bool):
+    return raw
+  return str(raw).lower() == "true"
+
+
+def split_evaluation_counts(
+    series: list[dict[str, Any]],
+) -> tuple[dict[str, int], dict[str, int]]:
+  """Splits `evaluation_count` totals into enforcing and per-policy dry-run.
+
+  Series without `policy_dry_run` (written before the label was introduced) are
+  counted as enforcing so historical windows stay complete.
+
+  Args:
+    series: The `timeSeries` array for `evaluation_count`.
+
+  Returns:
+    (enforcing, dry_run) maps of `final_verdict` -> non-zero total.
+  """
+  enforcing: dict[str, int] = {}
+  dry_run: dict[str, int] = {}
+  for entry in series:
+    labels = entry.get("metric", {}).get("labels") or {}
+    verdict = labels.get("final_verdict") or "(none)"
+    total = sum(
+        int(p.get("value", {}).get("int64Value", 0))
+        for p in entry.get("points") or []
+    )
+    if not total:
+      continue
+    target = dry_run if _is_dry_run(labels) else enforcing
+    target[verdict] = target.get(verdict, 0) + total
+  return enforcing, dry_run
 
 
 def bucket_bounds(options: dict[str, Any]) -> list[float]:
@@ -258,6 +299,7 @@ class Summary:
 
   inspected: int = 0
   verdicts: dict[str, int] = dataclasses.field(default_factory=dict)
+  dry_run_verdicts: dict[str, int] = dataclasses.field(default_factory=dict)
   tokens: dict[str, int] = dataclasses.field(default_factory=dict)
   # Latency in seconds. Percentiles are estimated from the histogram buckets,
   # so they can be no finer than the bucket layout the producer sends.
@@ -268,6 +310,10 @@ class Summary:
   @property
   def evaluated(self) -> int:
     return sum(self.verdicts.values())
+
+  @property
+  def dry_run_evaluated(self) -> int:
+    return sum(self.dry_run_verdicts.values())
 
   @property
   def tool_call_rate(self) -> float | None:
@@ -297,6 +343,8 @@ class Summary:
         "inspectedRequests": self.inspected,
         "evaluations": self.evaluated,
         "verdicts": self.verdicts,
+        "dryRunEvaluations": self.dry_run_evaluated,
+        "dryRunVerdicts": self.dry_run_verdicts,
         "toolCallRate": self.tool_call_rate,
         "denyRate": self.deny_rate,
         "tokens": self.tokens,
@@ -345,16 +393,16 @@ def collect(
 
   evaluations, err = series(
       "evaluation_count",
-      ["metric.label.final_verdict"],
+      ["metric.label.final_verdict", "metric.label.policy_dry_run"],
       "ALIGN_SUM",
       "REDUCE_SUM",
   )
   if err:
     return summary, err
   if evaluations is not None:
-    summary.verdicts = {
-        k: v for k, v in sum_counts(evaluations, "final_verdict").items() if v
-    }
+    summary.verdicts, summary.dry_run_verdicts = split_evaluation_counts(
+        evaluations
+    )
     if not evaluations:
       summary.notes.append("evaluation_count: no data in this window")
 
@@ -416,7 +464,11 @@ def render(ctx: ctx_mod.Context, summary: Summary, since: str) -> str:
       f"Window: since {since}",
       "",
   ]
-  if not summary.inspected and not summary.evaluated:
+  if (
+      not summary.inspected
+      and not summary.evaluated
+      and not summary.dry_run_evaluated
+  ):
     out.append(
         "No SGP activity in this window: no requests reached the SGP Engine."
         " This does not mean requests were allowed. On a project with little"
@@ -433,13 +485,27 @@ def render(ctx: ctx_mod.Context, summary: Summary, since: str) -> str:
     out.append(f"    {verdict:<8}{summary.verdicts[verdict]}")
   if rate is not None and summary.inspected > summary.evaluated:
     skipped = summary.inspected - summary.evaluated
-    out.append(
-        f"    {skipped} inspected request(s) contained no tool call, so the"
-        " judge was never invoked."
-    )
+    if summary.dry_run_evaluated:
+      out.append(
+          f"    {skipped} inspected request(s) had no enforcing evaluation (no"
+          " tool call, or observe-only dry-run policies only)."
+      )
+    else:
+      out.append(
+          f"    {skipped} inspected request(s) contained no tool call, so the"
+          " judge was never invoked."
+      )
   deny = summary.deny_rate
   if deny is not None:
     out.append(f"    deny rate {deny:.0%}")
+  if summary.dry_run_evaluated:
+    dry_parts = ", ".join(
+        f"{k} {v}" for k, v in sorted(summary.dry_run_verdicts.items())
+    )
+    out.append(
+        f"Dry-run:    {summary.dry_run_evaluated} observe-only evaluation(s)"
+        f" ({dry_parts}); excluded from rates above"
+    )
 
   if summary.tokens:
     out.append("")
@@ -447,9 +513,19 @@ def render(ctx: ctx_mod.Context, summary: Summary, since: str) -> str:
     out.append(f"Tokens:     {summary.total_tokens:,} ({parts})")
     per = summary.tokens_per_evaluation
     if per:
+      if summary.dry_run_evaluated:
+        out.append(
+            f"            ~{per:,.0f} per enforcing evaluation (token totals"
+            " include per-policy dry-run evaluations)"
+        )
+      else:
+        out.append(
+            f"            ~{per:,.0f} per evaluation -- consumption tracks"
+            " tool-calling turns, not traffic"
+        )
+    elif summary.dry_run_evaluated:
       out.append(
-          f"            ~{per:,.0f} per evaluation -- consumption tracks"
-          " tool-calling turns, not traffic"
+          "            token totals include per-policy dry-run evaluations"
       )
 
   if summary.eval_latency or summary.request_latency:

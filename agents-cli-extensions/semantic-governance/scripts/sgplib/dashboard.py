@@ -33,7 +33,7 @@ MONITORING_V1 = "https://monitoring.googleapis.com/v1"
 MANAGED_BY_LABEL = "managed-by"
 MANAGED_BY_VALUE = "agents-cli-sgp"
 VERSION_LABEL = "sgp-dashboard-version"
-VERSION = "1"
+VERSION = "2"
 EDITOR_ROLE = "roles/monitoring.dashboardEditor"
 VIEWER_ROLE = "roles/monitoring.dashboardViewer"
 
