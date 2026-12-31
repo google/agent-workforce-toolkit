@@ -55,6 +55,57 @@ class MetricsAggregationTest(unittest.TestCase):
         {"ALLOW": 2, "DENY": 1},
     )
 
+  def test_split_evaluation_counts_separates_enforcing_legacy_and_dry_run(self):
+    series = [
+        # Legacy point written before policy_dry_run existed -> enforcing.
+        {
+            "metric": {"labels": {"final_verdict": "ALLOW"}},
+            "points": [{"value": {"int64Value": "4"}}],
+        },
+        # Explicit false (string and bool) -> merged into enforcing.
+        {
+            "metric": {
+                "labels": {"final_verdict": "ALLOW", "policy_dry_run": "false"}
+            },
+            "points": [{"value": {"int64Value": "3"}}],
+        },
+        {
+            "metric": {
+                "labels": {"final_verdict": "DENY", "policy_dry_run": False}
+            },
+            "points": [{"value": {"int64Value": "2"}}],
+        },
+        {
+            "metric": {
+                "labels": {"final_verdict": "ERROR", "policy_dry_run": "false"}
+            },
+            "points": [{"value": {"int64Value": "1"}}],
+        },
+        # Per-policy dry-run (string and bool) -> dry_run.
+        {
+            "metric": {
+                "labels": {"final_verdict": "DENY", "policy_dry_run": "true"}
+            },
+            "points": [{"value": {"int64Value": "5"}}],
+        },
+        {
+            "metric": {
+                "labels": {"final_verdict": "DROPPED", "policy_dry_run": True}
+            },
+            "points": [{"value": {"int64Value": "2"}}],
+        },
+        # Zero-count series are omitted.
+        {
+            "metric": {
+                "labels": {"final_verdict": "ALLOW", "policy_dry_run": "true"}
+            },
+            "points": [{"value": {"int64Value": "0"}}],
+        },
+    ]
+    enforcing, dry_run = verdict_metrics.split_evaluation_counts(series)
+    self.assertEqual(enforcing, {"ALLOW": 7, "DENY": 2, "ERROR": 1})
+    self.assertEqual(dry_run, {"DENY": 5, "DROPPED": 2})
+
   def test_distribution_mean_is_count_weighted(self):
     # (1.0*2 + 4.0*1) / 3 == 2.0, not the unweighted 2.5.
     mean, count = verdict_metrics.mean_distribution(self.DIST)
@@ -69,6 +120,25 @@ class MetricsAggregationTest(unittest.TestCase):
     self.assertEqual(s.evaluated, 3)
     self.assertAlmostEqual(s.tool_call_rate, 1 / 3)
     self.assertAlmostEqual(s.deny_rate, 1 / 3)
+
+  def test_dry_run_evaluations_do_not_skew_rates(self):
+    s = verdict_metrics.Summary(
+        inspected=5,
+        verdicts={"ALLOW": 3, "DENY": 1, "ERROR": 1},
+        dry_run_verdicts={"DENY": 4, "DROPPED": 1},
+        tokens={"input": 1000},
+    )
+    self.assertEqual(s.evaluated, 5)
+    self.assertEqual(s.dry_run_evaluated, 5)
+    self.assertLessEqual(s.tool_call_rate, 1.0)
+    self.assertAlmostEqual(s.tool_call_rate, 1.0)
+    self.assertAlmostEqual(s.deny_rate, 1 / 5)
+    self.assertAlmostEqual(s.tokens_per_evaluation, 200.0)
+    as_dict = s.as_dict()
+    self.assertEqual(as_dict["evaluations"], 5)
+    self.assertEqual(as_dict["verdicts"], {"ALLOW": 3, "DENY": 1, "ERROR": 1})
+    self.assertEqual(as_dict["dryRunEvaluations"], 5)
+    self.assertEqual(as_dict["dryRunVerdicts"], {"DENY": 4, "DROPPED": 1})
 
   def test_rates_are_none_rather_than_zero_when_undefined(self):
     # Nothing inspected is not a 0% tool-call rate; it is unknown.
@@ -476,7 +546,137 @@ class MetricsExecutionTest(unittest.TestCase):
     self.assertEqual(parsed["inspectedRequests"], 9)
     self.assertEqual(parsed["evaluations"], 3)
     self.assertEqual(parsed["verdicts"], {"ALLOW": 2, "DENY": 1})
+    self.assertEqual(parsed["dryRunEvaluations"], 0)
+    self.assertEqual(parsed["dryRunVerdicts"], {})
     self.assertEqual(parsed["tokens"], {"input": 100})
+
+  def test_collect_groups_by_policy_dry_run_and_renders_separate_breakdown(
+      self,
+  ):
+    client = mock.MagicMock()
+    evals = gcp.Response(
+        200,
+        {
+            "timeSeries": [
+                {
+                    "metric": {
+                        "labels": {
+                            "final_verdict": "ALLOW",
+                            "policy_dry_run": "false",
+                        }
+                    },
+                    "points": [{"value": {"int64Value": "3"}}],
+                },
+                {
+                    "metric": {
+                        "labels": {
+                            "final_verdict": "ERROR",
+                            "policy_dry_run": "false",
+                        }
+                    },
+                    "points": [{"value": {"int64Value": "1"}}],
+                },
+                {
+                    "metric": {
+                        "labels": {
+                            "final_verdict": "DENY",
+                            "policy_dry_run": "true",
+                        }
+                    },
+                    "points": [{"value": {"int64Value": "4"}}],
+                },
+            ]
+        },
+        "",
+    )
+    requests = gcp.Response(
+        200,
+        {
+            "timeSeries": [{
+                "metric": {"labels": {"status": "OK"}},
+                "points": [{"value": {"int64Value": "4"}}],
+            }]
+        },
+        "",
+    )
+    tokens = gcp.Response(
+        200,
+        {
+            "timeSeries": [{
+                "metric": {"labels": {"category": "input"}},
+                "points": [{"value": {"int64Value": "800"}}],
+            }]
+        },
+        "",
+    )
+    empty = gcp.Response(200, {"timeSeries": []}, "")
+    client.get.side_effect = [evals, requests, tokens, empty, empty]
+
+    ctx = self._make_context(client)
+    summary, err = verdict_metrics.collect(
+        ctx, "2026-08-01T00:00:00Z", "2026-08-02T00:00:00Z"
+    )
+    self.assertIsNone(err)
+    first_url = client.get.call_args_list[0][0][0]
+    self.assertIn("groupByFields=metric.label.final_verdict", first_url)
+    self.assertIn("groupByFields=metric.label.policy_dry_run", first_url)
+    self.assertEqual(summary.verdicts, {"ALLOW": 3, "ERROR": 1})
+    self.assertEqual(summary.dry_run_verdicts, {"DENY": 4})
+    self.assertAlmostEqual(summary.tool_call_rate, 1.0)
+    self.assertAlmostEqual(summary.deny_rate, 0.0)
+
+    rendered = verdict_metrics.render(ctx, summary, "2026-08-01T00:00:00Z")
+    self.assertIn("Evaluated:  4  (100% of inspected)", rendered)
+    self.assertIn("ALLOW   3", rendered)
+    self.assertIn("ERROR   1", rendered)
+    self.assertIn("deny rate 0%", rendered)
+    self.assertIn(
+        "Dry-run:    4 observe-only evaluation(s) (DENY 4); excluded from"
+        " rates above",
+        rendered,
+    )
+    self.assertIn(
+        "~200 per enforcing evaluation (token totals include per-policy"
+        " dry-run evaluations)",
+        rendered,
+    )
+
+  def test_render_with_only_dry_run_activity_does_not_claim_no_activity(self):
+    ctx = self._make_context(mock.MagicMock())
+    summary = verdict_metrics.Summary(
+        dry_run_verdicts={"DENY": 2, "DROPPED": 1},
+        tokens={"input": 500},
+    )
+    rendered = verdict_metrics.render(ctx, summary, "2026-08-01T00:00:00Z")
+    self.assertNotIn("No SGP activity", rendered)
+    self.assertIn(
+        "Dry-run:    3 observe-only evaluation(s) (DENY 2, DROPPED 1);"
+        " excluded from rates above",
+        rendered,
+    )
+    self.assertIn(
+        "token totals include per-policy dry-run evaluations", rendered
+    )
+
+  def test_render_inspected_with_dry_run_only_notes_no_enforcing_eval(self):
+    ctx = self._make_context(mock.MagicMock())
+    summary = verdict_metrics.Summary(
+        inspected=4,
+        dry_run_verdicts={"DENY": 3, "ALLOW": 1},
+        tokens={"input": 600},
+    )
+    rendered = verdict_metrics.render(ctx, summary, "2026-08-01T00:00:00Z")
+    self.assertNotIn("judge was never invoked", rendered)
+    self.assertIn(
+        "4 inspected request(s) had no enforcing evaluation (no tool call,"
+        " or observe-only dry-run policies only).",
+        rendered,
+    )
+    self.assertIn(
+        "Dry-run:    4 observe-only evaluation(s) (ALLOW 1, DENY 3);"
+        " excluded from rates above",
+        rendered,
+    )
 
 
 class MetricsParserTest(unittest.TestCase):
@@ -620,10 +820,9 @@ class CreateDashboardTest(DashboardCommandTestBase):
     self.assertIn("sgp-quickstart-us-east1", out)
     self.assertIn("CREATE (none exists)", out)
     self.assertIn("managed-by=agents-cli-sgp", out)
+    self.assertIn("sgp-dashboard-version=2", out)
     self.assertRegex(out, r"- Evaluations / min \(total\) +\[scorecard\]\n")
-    self.assertRegex(
-        out, r"- Verdict distribution \(ALLOW vs DENY\) +\[pie\]\n"
-    )
+    self.assertRegex(out, r"- Verdict distribution +\[pie\]\n")
     chart_columns = {
         line.index("[")
         for line in out.splitlines()
@@ -789,10 +988,10 @@ class GetDashboardTest(DashboardCommandTestBase):
     self.assertNotIn("To update it", out)
 
   def test_older_version_says_how_to_update(self):
-    client = fakes.RecordingClient(get=_ok(self._versioned("0")))
+    client = fakes.RecordingClient(get=_ok(self._versioned("1")))
     rc, out, _ = self._get(client)
     self.assertEqual(rc, 0)
-    self.assertIn("(older; current is", out)
+    self.assertIn("1 (older; current is 2)", out)
     self.assertIn(
         "To update it, run: agents-cli sgp metrics delete-dashboard"
         " --project=p --region=us-east1, then: agents-cli sgp metrics"

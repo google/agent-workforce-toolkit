@@ -12,7 +12,7 @@
           "scorecard": {
             "timeSeriesQuery": {
               "timeSeriesFilter": {
-                "filter": "metric.type=\"aiplatform.googleapis.com/semantic_governance/evaluation_count\" resource.label.\"location\"=\"{{REGION}}\"",
+                "filter": "metric.type=\"aiplatform.googleapis.com/semantic_governance/evaluation_count\" metric.label.\"policy_dry_run\"!=true resource.label.\"location\"=\"{{REGION}}\"",
                 "aggregation": {
                   "alignmentPeriod": "60s",
                   "perSeriesAligner": "ALIGN_DELTA",
@@ -36,7 +36,7 @@
           "scorecard": {
             "timeSeriesQuery": {
               "timeSeriesFilter": {
-                "filter": "metric.type=\"aiplatform.googleapis.com/semantic_governance/evaluation_count\" metric.label.\"final_verdict\"=\"DENY\" resource.label.\"location\"=\"{{REGION}}\"",
+                "filter": "metric.type=\"aiplatform.googleapis.com/semantic_governance/evaluation_count\" metric.label.\"final_verdict\"=\"DENY\" metric.label.\"policy_dry_run\"!=true resource.label.\"location\"=\"{{REGION}}\"",
                 "aggregation": {
                   "alignmentPeriod": "60s",
                   "perSeriesAligner": "ALIGN_DELTA",
@@ -80,13 +80,13 @@
         "width": 6,
         "height": 5,
         "widget": {
-          "title": "Evaluations by verdict (ALLOW vs DENY)",
+          "title": "Evaluations by verdict",
           "xyChart": {
             "dataSets": [
               {
                 "timeSeriesQuery": {
                   "timeSeriesFilter": {
-                    "filter": "metric.type=\"aiplatform.googleapis.com/semantic_governance/evaluation_count\" resource.label.\"location\"=\"{{REGION}}\"",
+                    "filter": "metric.type=\"aiplatform.googleapis.com/semantic_governance/evaluation_count\" metric.label.\"policy_dry_run\"!=true resource.label.\"location\"=\"{{REGION}}\"",
                     "aggregation": {
                       "alignmentPeriod": "60s",
                       "perSeriesAligner": "ALIGN_DELTA",
@@ -162,32 +162,20 @@
               {
                 "timeSeriesQuery": {
                   "timeSeriesFilter": {
-                    "filter": "metric.type=\"aiplatform.googleapis.com/semantic_governance/request_count\" metric.label.\"request_type\"=\"OTHER\" resource.label.\"location\"=\"{{REGION}}\"",
+                    "filter": "metric.type=\"aiplatform.googleapis.com/semantic_governance/request_count\" resource.label.\"location\"=\"{{REGION}}\"",
                     "aggregation": {
                       "alignmentPeriod": "60s",
                       "perSeriesAligner": "ALIGN_DELTA",
-                      "crossSeriesReducer": "REDUCE_SUM"
+                      "crossSeriesReducer": "REDUCE_SUM",
+                      "groupByFields": [
+                        "metric.label.\"request_type\""
+                      ]
                     }
                   }
                 },
                 "plotType": "STACKED_AREA",
-                "legendTemplate": "OTHER",
-                "targetAxis": "Y1"
-              },
-              {
-                "timeSeriesQuery": {
-                  "timeSeriesFilter": {
-                    "filter": "metric.type=\"aiplatform.googleapis.com/semantic_governance/request_count\" metric.label.\"request_type\"=\"LLM\" resource.label.\"location\"=\"{{REGION}}\"",
-                    "aggregation": {
-                      "alignmentPeriod": "60s",
-                      "perSeriesAligner": "ALIGN_DELTA",
-                      "crossSeriesReducer": "REDUCE_SUM"
-                    }
-                  }
-                },
-                "plotType": "STACKED_AREA",
-                "legendTemplate": "LLM",
-                "targetAxis": "Y1"
+                "targetAxis": "Y1",
+                "legendTemplate": "${metric.labels.request_type}"
               }
             ],
             "yAxis": {
@@ -329,7 +317,7 @@
         "width": 3,
         "height": 4,
         "widget": {
-          "title": "Verdict distribution (ALLOW vs DENY)",
+          "title": "Verdict distribution",
           "pieChart": {
             "chartType": "DONUT",
             "showLabels": true,
@@ -338,7 +326,7 @@
                 "sliceNameTemplate": "${metric.labels.final_verdict}",
                 "timeSeriesQuery": {
                   "timeSeriesFilter": {
-                    "filter": "metric.type=\"aiplatform.googleapis.com/semantic_governance/evaluation_count\" resource.label.\"location\"=\"{{REGION}}\"",
+                    "filter": "metric.type=\"aiplatform.googleapis.com/semantic_governance/evaluation_count\" metric.label.\"policy_dry_run\"!=true resource.label.\"location\"=\"{{REGION}}\"",
                     "aggregation": {
                       "alignmentPeriod": "60s",
                       "perSeriesAligner": "ALIGN_DELTA",
@@ -398,7 +386,7 @@
             "dataSets": [
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "sum(increase(aiplatform_googleapis_com:semantic_governance_evaluation_latencies_bucket{le=\"+Inf\",location=\"{{REGION}}\"}[5m])) - sum(increase(aiplatform_googleapis_com:semantic_governance_evaluation_latencies_bucket{le=\"30000\",location=\"{{REGION}}\"}[5m]))"
+                  "prometheusQuery": "sum(increase(aiplatform_googleapis_com:semantic_governance_evaluation_latencies_bucket{le=\"+Inf\",location=\"{{REGION}}\"}[5m])) - sum(increase(aiplatform_googleapis_com:semantic_governance_evaluation_latencies_bucket{le=\"30\",location=\"{{REGION}}\"}[5m]))"
                 },
                 "plotType": "STACKED_BAR",
                 "legendTemplate": ">30s",
@@ -407,7 +395,7 @@
               },
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "sum(increase(aiplatform_googleapis_com:semantic_governance_evaluation_latencies_bucket{le=\"30000\",location=\"{{REGION}}\"}[5m])) - sum(increase(aiplatform_googleapis_com:semantic_governance_evaluation_latencies_bucket{le=\"5\",location=\"{{REGION}}\"}[5m]))"
+                  "prometheusQuery": "sum(increase(aiplatform_googleapis_com:semantic_governance_evaluation_latencies_bucket{le=\"30\",location=\"{{REGION}}\"}[5m])) - sum(increase(aiplatform_googleapis_com:semantic_governance_evaluation_latencies_bucket{le=\"5\",location=\"{{REGION}}\"}[5m]))"
                 },
                 "plotType": "STACKED_BAR",
                 "legendTemplate": "5-30s",

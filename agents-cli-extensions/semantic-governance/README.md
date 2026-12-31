@@ -267,9 +267,11 @@ asked. Treat it appropriately, and review it before you share it.
 of the SGP metrics for one region, named `sgp-quickstart-<region>`, and prints
 its console link. If that dashboard already exists, it changes nothing.
 `metrics get-dashboard` reports whether the dashboard exists, whether this
-extension created it, and its version; it exits `0` when there is none.
-`metrics delete-dashboard` and `teardown` delete it only if it carries the label
-`managed-by: agents-cli-sgp`, which `create-dashboard` sets; pass
+extension created it, and its version; it exits `0` when there is none. When a
+newer dashboard version is available, `metrics get-dashboard` and `assess` note
+it and print the `delete-dashboard` and `create-dashboard` commands to recreate
+it. `metrics delete-dashboard` and `teardown` delete it only if it carries the
+label `managed-by: agents-cli-sgp`, which `create-dashboard` sets; pass
 `--preserve-dashboard` to `teardown` to keep it.
 
 ## Authentication

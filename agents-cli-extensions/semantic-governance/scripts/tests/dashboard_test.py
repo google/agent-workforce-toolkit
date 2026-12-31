@@ -83,9 +83,10 @@ class BuildTest(unittest.TestCase):
     self.assertEqual(body["displayName"], "Mine")
 
   def test_both_labels(self):
+    self.assertEqual(dashboard.VERSION, "2")
     self.assertEqual(
         self.body["labels"],
-        {"managed-by": "agents-cli-sgp", "sgp-dashboard-version": "1"},
+        {"managed-by": "agents-cli-sgp", "sgp-dashboard-version": "2"},
     )
 
   def test_twelve_panels(self):
@@ -135,9 +136,74 @@ class BuildTest(unittest.TestCase):
             "Evaluations / min (total)",
             "Denied evaluations / min",
             "Requests / min (total)",
-            "Verdict distribution (ALLOW vs DENY)",
+            "Verdict distribution",
         ],
     )
+
+  def _widget_by_title(self, title):
+    for tile in self.body["mosaicLayout"]["tiles"]:
+      widget = tile["widget"]
+      if widget.get("title") == title:
+        return widget
+    self.fail(f"widget {title!r} not found")
+
+  def test_enforcing_evaluation_widgets_exclude_policy_dry_run(self):
+    expected_titles = [
+        "Evaluations / min (total)",
+        "Denied evaluations / min",
+        "Evaluations by verdict",
+        "Verdict distribution",
+    ]
+    for title in expected_titles:
+      widget = self._widget_by_title(title)
+      if "scorecard" in widget:
+        filters = [
+            widget["scorecard"]["timeSeriesQuery"]["timeSeriesFilter"]["filter"]
+        ]
+      elif "xyChart" in widget:
+        filters = [
+            ds["timeSeriesQuery"]["timeSeriesFilter"]["filter"]
+            for ds in widget["xyChart"]["dataSets"]
+        ]
+      else:
+        filters = [
+            ds["timeSeriesQuery"]["timeSeriesFilter"]["filter"]
+            for ds in widget["pieChart"]["dataSets"]
+        ]
+      for flt in filters:
+        self.assertIn(
+            'metric.type="aiplatform.googleapis.com/semantic_governance/'
+            'evaluation_count"',
+            flt,
+            title,
+        )
+        self.assertIn('metric.label."policy_dry_run"!=true', flt, title)
+    for title in dashboard.panel_titles(self.body):
+      self.assertNotIn("ALLOW vs DENY", title)
+
+  def test_latency_buckets_use_30_seconds_not_30000(self):
+    widget = self._widget_by_title("Evaluation latency distribution (buckets)")
+    queries = {
+        ds["legendTemplate"]: ds["timeSeriesQuery"]["prometheusQuery"]
+        for ds in widget["xyChart"]["dataSets"]
+    }
+    self.assertNotIn("30000", json.dumps(self.body))
+    self.assertIn('le="30"', queries[">30s"])
+    self.assertIn('le="30"', queries["5-30s"])
+
+  def test_requests_by_egress_type_groups_dynamically(self):
+    widget = self._widget_by_title("Requests by intercepted egress type")
+    data_sets = widget["xyChart"]["dataSets"]
+    self.assertEqual(len(data_sets), 1)
+    ds = data_sets[0]
+    ts_filter = ds["timeSeriesQuery"]["timeSeriesFilter"]
+    self.assertNotIn('"OTHER"', ts_filter["filter"])
+    self.assertNotIn('"LLM"', ts_filter["filter"])
+    self.assertEqual(
+        ts_filter["aggregation"]["groupByFields"],
+        ['metric.label."request_type"'],
+    )
+    self.assertEqual(ds["legendTemplate"], "${metric.labels.request_type}")
 
   def test_console_url(self):
     self.assertEqual(
